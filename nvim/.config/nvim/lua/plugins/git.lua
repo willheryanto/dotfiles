@@ -12,6 +12,15 @@ return {
   {
     "lewis6991/gitsigns.nvim",
     event = { "BufReadPost", "BufNewFile" },
+    -- Global so ]h also works in diff windows gitsigns never attaches to; ]c belongs to treesitter
+    keys = {
+      { "]h", function()
+        if vim.wo.diff then vim.cmd.normal({ "]c", bang = true }) else require("gitsigns").nav_hunk("next") end
+      end, desc = "Next Hunk" },
+      { "[h", function()
+        if vim.wo.diff then vim.cmd.normal({ "[c", bang = true }) else require("gitsigns").nav_hunk("prev") end
+      end, desc = "Prev Hunk" },
+    },
     opts = {
       signs = {
         add = { text = "▎" },
@@ -35,8 +44,6 @@ return {
         end
 
         -- Navigation
-        map("n", "]h", function() gs.nav_hunk("next") end, "Next Hunk")
-        map("n", "[h", function() gs.nav_hunk("prev") end, "Prev Hunk")
         map("n", "]H", function() gs.nav_hunk("last") end, "Last Hunk")
         map("n", "[H", function() gs.nav_hunk("first") end, "First Hunk")
 
@@ -64,6 +71,9 @@ return {
     cmd = "CodeDiff",
     keys = {
       { "<leader>gdc", "<cmd>CodeDiff<cr>", desc = "Diff (working tree)" },
+      { "<leader>gdf", "<cmd>CodeDiff history %<cr>", desc = "File History (current)" },
+      { "<leader>gdh", "<cmd>CodeDiff history<cr>", desc = "File History (repo)" },
+      { "<leader>gds", "<cmd>StackDiff<cr>", desc = "Stack layer diff" },
     },
     opts = {
       explorer = {
@@ -71,7 +81,16 @@ return {
       },
       keymaps = {
         view = {
+          next_hunk = "]h",
+          prev_hunk = "[h",
+          next_file = "<Tab>",
+          prev_file = "<S-Tab>",
           toggle_stage = "g-",
+          stage_hunk = "<leader>ghs",
+          unstage_hunk = "<leader>ghu",
+          discard_hunk = "<leader>ghr",
+          toggle_layout = "gl",
+          toggle_compact = "gC",
         },
         explorer = {
           stage_all = false,
@@ -93,7 +112,6 @@ return {
     keys = {
       { "<leader>gg", function() require("snacks").lazygit() end, desc = "Lazygit (cwd)" },
       { "<leader>gG", function() require("snacks").lazygit({ cwd = vim.fn.expand("%:p:h") }) end, desc = "Lazygit (file dir)" },
-      { "<leader>gf", function() require("snacks").lazygit.log_file() end, desc = "Lazygit File History" },
       { "<leader>gl", function() require("snacks").lazygit.log() end, desc = "Lazygit Log" },
       { "<leader>gy", function() require("snacks").gitbrowse({ open = function(url) vim.fn.setreg("+", url) end, notify = false }) end, desc = "Copy Git URL", mode = { "n", "x" } },
       { "<leader>gY", function() require("snacks").gitbrowse() end, desc = "Open Git URL", mode = { "n", "x" } },

@@ -43,10 +43,13 @@ autocmd("LspAttach", {
     end, "Go to definition")
     map("n", "gD", fzf.lsp_declarations, "Go to declaration")
     map("n", "gR", fzf.lsp_references, "Show references") -- Changed to gR
-    map("n", "gi", fzf.lsp_implementations, "Go to implementation")
+    map("n", "gri", fzf.lsp_implementations, "Go to implementation")
     map("n", "gy", fzf.lsp_typedefs, "Go to type definition")
-    map("n", "K", vim.lsp.buf.hover, "Hover documentation")
-    map("n", "gK", vim.lsp.buf.signature_help, "Signature help")
+    -- Octo review diffs keep K and gK for Claude explain; an LSP attaching later must not take them back
+    if not vim.b[event.buf].octo_diff_props then
+      map("n", "K", vim.lsp.buf.hover, "Hover documentation")
+      map("n", "gK", vim.lsp.buf.signature_help, "Signature help")
+    end
     map("i", "<C-k>", vim.lsp.buf.signature_help, "Signature help")
     map("n", "<leader>cr", vim.lsp.buf.rename, "Rename symbol")
     map({ "n", "v" }, "<leader>ca", fzf.lsp_code_actions, "Code action")
