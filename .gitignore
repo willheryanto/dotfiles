@@ -5,3 +5,6 @@ fish/.config/fish/fish_variables
 
 # Optional per-machine overrides
 local/
+
+# Python bytecode from bin scripts
+__pycache__/
