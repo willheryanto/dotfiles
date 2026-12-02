@@ -9,7 +9,7 @@
     "library": [
       "${3rd}/luv/library",
       "$VIMRUNTIME/lua",
-      "/Users/willheryanto/.local/share/nvim/lazy/obsidian.nvim/lua"
+      "$HOME/.local/share/nvim/lazy/obsidian.nvim/lua"
     ],
     "checkThirdParty": false
   },
