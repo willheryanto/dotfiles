@@ -1,0 +1,16 @@
+#!/bin/sh
+# Refuse staged lines that hold an absolute /Users/<name> path or this machine's username; use $HOME or ~ instead.
+# The username check is skipped when it equals the GitHub owner of origin, which is public anyway.
+# Enable once per clone: git config core.hooksPath .githooks
+user=$(id -un)
+owner=$(git remote get-url origin 2>/dev/null | sed -E 's#.*[:/]([^/]+)/[^/]+$#\1#')
+added=$(git diff --cached -U0 --no-color | grep '^+' | grep -v '^+++')
+hits=$( {
+  printf '%s\n' "$added" | grep -E '/Users/[A-Za-z0-9._-]+'
+  [ "$user" = "$owner" ] || printf '%s\n' "$added" | grep -iF "$user"
+} | sort -u)
+if [ -n "$hits" ]; then
+  echo "pre-commit: staged lines contain a /Users/<name> path or this machine's username; use \$HOME or ~ instead:" >&2
+  printf '%s\n' "$hits" >&2
+  exit 1
+fi

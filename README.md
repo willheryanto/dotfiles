@@ -7,3 +7,5 @@ stow -d ~/ghq/github.com/willheryanto/dotfiles -t ~ --no-folding --ignore='\.DS_
 ```
 
 After adding a file, run it again with `-R` to link it.
+
+After cloning, turn on the guard that keeps absolute `/Users/<name>` paths out of commits: `git config core.hooksPath .githooks`.
