@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# zmx-reap <session>: force-kill a zmx session whose daemon is hung
+# (`zmx ls` shows status=unreachable and `zmx kill` never returns).
+set -euo pipefail
+
+name=${1:?usage: zmx-reap <session>}
+
+# The daemon is the `zmx attach|run <name>` process without a tty; clients have one.
+pids=$(ps -axo pid=,tty=,command= | awk -v n="$name" '
+  $2 == "??" && $3 == "zmx" && $4 ~ /^(a|attach|r|run)$/ {
+    for (i = 5; i <= NF; i++) if ($i == n) { print $1; break }
+  }')
+
+for pid in $pids; do
+  echo "killing daemon $pid and its children:"
+  ps -o pid=,command= -p "$pid" $(pgrep -P "$pid" | sed 's/^/-p /') | sed 's/^/  /'
+  pkill -9 -P "$pid" || true
+  kill -9 "$pid"
+done
+[[ -n "$pids" ]] || echo "no daemon process found for '$name'"
+
+rm -f "$(zmx version | awk '$1 == "socket_dir" { print $2 }')/$name"

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+command -v cmux >/dev/null || { echo "zmx-cmux: cmux is required" >&2; exit 1; }
+command -v zmx >/dev/null || { echo "zmx-cmux: zmx is required" >&2; exit 1; }
+command -v fzf >/dev/null || { echo "zmx-cmux: fzf is required" >&2; exit 1; }
+
+sessions=$(zmx list --where clients=1 2>/dev/null || true)
+[[ -n "$sessions" ]] || { echo "No attached zmx sessions."; exit 0; }
+
+rows=()
+while IFS= read -r session; do
+  name=$(sed -n 's/.*name=\([^[:space:]]*\).*/\1/p' <<<"$session")
+  [[ -n "$name" ]] || continue
+
+  while read -r pid tty command; do
+    [[ "$tty" != "??" && "$command" == "zmx attach $name" ]] || continue
+
+    location=$(cmux tree --all 2>/dev/null | awk -v wanted="tty=$tty" '
+      /workspace workspace:/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^workspace:[0-9]+$/) workspace = $i
+      }
+      /pane pane:/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^pane:[0-9]+$/) pane = $i
+      }
+      /surface surface:/ && $NF == wanted {
+        for (i = 1; i <= NF; i++) if ($i ~ /^surface:[0-9]+$/) surface = $i
+        print workspace "\t" pane "\t" surface
+        exit
+      }
+    ')
+
+    [[ -n "$location" ]] || continue
+    IFS=$'\t' read -r workspace pane surface <<<"$location"
+    rows+=("$name"$'\t'"$workspace"$'\t'"$surface"$'\t'"$tty"$'\t'"$pid")
+  done < <(ps axww -o pid=,tty=,command=)
+done <<<"$sessions"
+
+[[ ${#rows[@]} -gt 0 ]] || { echo "No attached zmx sessions have a matching cmux surface."; exit 0; }
+
+selected=$(printf '%s\n' "${rows[@]}" | fzf \
+  --delimiter=$'\t' \
+  --with-nth='1,2,3,4' \
+  --header='zmx session  workspace  surface  tty' \
+  --layout=reverse \
+  --height=~100% \
+  --border \
+  --prompt='Jump to zmx > ') || exit 0
+
+IFS=$'\t' read -r name workspace surface tty pid <<<"$selected"
+cmux rpc surface.focus "{\"surface_id\":\"$surface\"}" >/dev/null
+echo "Focused $name on $workspace / $surface ($tty)"

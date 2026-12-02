@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1-}" == "-h" || "${1-}" == "--help" ]]; then
+  cat <<'EOF'
+Usage: mdtable2tsv < markdown.md
+
+Convert Markdown tables from stdin into TSV.
+Requires: pandoc, jq
+EOF
+  exit 0
+fi
+
+if ! command -v pandoc >/dev/null 2>&1; then
+  echo "mdtable2tsv: missing dependency: pandoc" >&2
+  exit 127
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "mdtable2tsv: missing dependency: jq" >&2
+  exit 127
+fi
+
+if [[ -t 0 ]]; then
+  echo "mdtable2tsv: expected Markdown table from stdin" >&2
+  echo "example: pbpaste | mdtable2tsv" >&2
+  exit 2
+fi
+
+pandoc -f gfm -t json | jq -r '
+  def inlines_to_text:
+    map(
+      if .t == "Str" then .c
+      elif .t == "Code" then .c[1]
+      elif .t == "Space" then " "
+      elif .t == "SoftBreak" or .t == "LineBreak" then " "
+      else ""
+      end
+    )
+    | join("")
+    | gsub(" +"; " ")
+    | gsub("^ +| +$"; "");
+
+  def celltxt:
+    .[4]
+    | map(.c // [])
+    | flatten
+    | inlines_to_text;
+
+  .blocks[]
+  | select(.t=="Table")
+  | .c as $c
+  | (
+      ($c[3][1][] | .[1] | map(celltxt)),
+      ($c[4][][3][] | .[1] | map(celltxt))
+    )
+  | @tsv
+'

@@ -1,0 +1,86 @@
+#!/bin/sh
+
+set -eu
+
+battery_info=$(pmset -g batt)
+power_source=$(printf '%s\n' "$battery_info" | sed -n "s/^Now drawing from '\(.*\)'/\1/p")
+charge=$(printf '%s\n' "$battery_info" | sed -n 's/.*[[:space:]]\([0-9][0-9]*\)%;.*/\1/p' | head -n 1)
+events=$(pmset -g log | awk '
+  function charge() {
+    match($0, /Charge: [0-9][0-9]*/)
+    return substr($0, RSTART + 8, RLENGTH - 8)
+  }
+  /Using AC\(Charge: [0-9][0-9]*\)/ {
+    ac_timestamp = $1 " " $2 " " $3
+    ac_charge = charge()
+    batt_timestamp = ""
+    batt_charge = ""
+  }
+  /Using Batt\(Charge: [0-9][0-9]*\)/ {
+    if (ac_timestamp != "") {
+      batt_timestamp = $1 " " $2 " " $3
+      batt_charge = charge()
+    }
+  }
+  END {
+    printf "%s\t%s\t%s\t%s\n", ac_timestamp, ac_charge, batt_timestamp, batt_charge
+  }
+')
+now=$(date +%s)
+
+IFS="$(printf '\t')" read -r ac_timestamp ac_charge unplugged_timestamp unplugged_charge <<EOF
+$events
+EOF
+
+[ -n "$power_source" ] || power_source=unknown
+[ -n "$charge" ] || charge=unknown
+
+printf 'Power source: %s\n' "$power_source"
+if [ "$charge" = unknown ]; then
+  printf 'Charge: unavailable\n'
+else
+  printf 'Charge: %s%%\n' "$charge"
+fi
+
+if [ -z "$ac_timestamp" ]; then
+  printf 'Last unplugged: unavailable\nRate since unplugged: unavailable (no AC event)\nLast AC event: unavailable\n'
+  exit 0
+fi
+
+printf 'Last unplugged: %s (%s%%)\n' "${unplugged_timestamp:-unavailable}" "${unplugged_charge:-unavailable}"
+printf 'Last AC event: %s (%s%%)\n' "$ac_timestamp" "$ac_charge"
+
+if [ -z "$unplugged_timestamp" ]; then
+  printf 'Rate since unplugged: unavailable (no battery event after AC)\n'
+  exit 0
+fi
+
+if [ "$charge" = unknown ]; then
+  printf 'Rate since unplugged: unavailable (current charge unavailable)\n'
+  exit 0
+fi
+
+event_epoch=$(date -j -f '%Y-%m-%d %H:%M:%S %z' "$unplugged_timestamp" +%s 2>/dev/null || :)
+if [ -z "$event_epoch" ]; then
+  printf 'Rate since unplugged: unavailable (invalid event timestamp)\n'
+  exit 0
+fi
+
+elapsed=$((now - event_epoch))
+if [ "$elapsed" -le 0 ]; then
+  printf 'Rate since unplugged: unavailable (event is not in the past)\n'
+  exit 0
+fi
+
+elapsed_hours=$((elapsed / 3600))
+elapsed_minutes=$(((elapsed % 3600) / 60))
+if [ "$elapsed_hours" -gt 0 ]; then
+  elapsed_duration="${elapsed_hours}h ${elapsed_minutes}m"
+else
+  elapsed_duration="${elapsed_minutes}m"
+fi
+printf 'Elapsed since unplugged: %s\n' "$elapsed_duration"
+
+rate=$(awk -v current="$charge" -v previous="$unplugged_charge" -v seconds="$elapsed" \
+  'BEGIN { printf "%+.1f", (current - previous) * 3600 / seconds }')
+printf 'Rate since unplugged: %s percentage points per hour\n' "$rate"

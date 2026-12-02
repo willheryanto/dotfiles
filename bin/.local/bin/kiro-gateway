@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_dir="$HOME/ghq/github.com/willheryanto/kiro-gateway"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/kiro-gateway"
+pid_file="$state_dir/kiro-gateway.pid"
+log_file="$state_dir/kiro-gateway.log"
+
+usage() {
+  cat <<'EOF'
+Usage: kiro-gateway [start|stop|restart|status|logs] [-- gateway args]
+       kiro-gateway usage [--refresh] [--json]
+       kiro-gateway models [--json]
+
+Manage Kiro Gateway as a background process, show Kiro credit usage, or list models.
+
+usage options:
+  --refresh   Bypass the gateway's 60s usage cache
+  --json      Print the raw /v1/usage response
+
+models options:
+  --json      Print the raw /v1/models response
+
+Environment (usage, models):
+  KIRO_GATEWAY_URL  Gateway base URL (default: http://127.0.0.1:$SERVER_PORT from .env, or 8000)
+  KIRO_GATEWAY_KEY  Proxy API key (default: PROXY_API_KEY from the repo .env)
+
+Examples:
+  kiro-gateway start
+  kiro-gateway start -- --port 9000
+  kiro-gateway logs
+  kiro-gateway usage
+  kiro-gateway models
+EOF
+}
+
+stored_pid() {
+  if [[ -f "$pid_file" ]]; then
+    cat "$pid_file"
+  fi
+}
+
+is_running() {
+  local pid="${1:-}"
+
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+show_status() {
+  local pid
+  pid="$(stored_pid)"
+
+  if is_running "$pid"; then
+    echo "running"
+    echo "$pid"
+    echo "$log_file"
+  else
+    echo "stopped"
+    [[ -f "$pid_file" ]] && rm -f "$pid_file"
+    return 0
+  fi
+}
+
+resolve_port() {
+  local port="${SERVER_PORT:-8000}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port|-p) port="${2:-$port}"; shift 2 ;;
+      --port=*) port="${1#*=}"; shift ;;
+      *) shift ;;
+    esac
+  done
+  echo "$port"
+}
+
+start_gateway() {
+  local pid
+  pid="$(stored_pid)"
+
+  if is_running "$pid"; then
+    echo "kiro-gateway is already running"
+    return 0
+  fi
+
+  mkdir -p "$state_dir"
+
+  (
+    cd "$repo_dir"
+    nohup uv run python main.py "$@" >>"$log_file" 2>&1 < /dev/null &
+    echo $! > "$pid_file"
+  )
+
+  local child_pid port
+  child_pid="$(stored_pid)"
+  port="$(resolve_port "$@")"
+
+  local i=0
+  while [[ $i -lt 15 ]]; do
+    if ! is_running "$child_pid"; then
+      echo "kiro-gateway failed to start:" >&2
+      tail -20 "$log_file" | grep -E "ERROR|WARNING|RuntimeError|raise " >&2
+      rm -f "$pid_file"
+      return 1
+    fi
+    if curl -s -o /dev/null -w '' "http://localhost:${port}/health" 2>/dev/null; then
+      echo "started kiro-gateway"
+      echo "$child_pid"
+      echo "$log_file"
+      return 0
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+
+  echo "started kiro-gateway (still initializing, check logs if issues persist)"
+  echo "$child_pid"
+  echo "$log_file"
+}
+
+stop_gateway() {
+  local pid
+  pid="$(stored_pid)"
+
+  if ! is_running "$pid"; then
+    echo "kiro-gateway is not running"
+    [[ -f "$pid_file" ]] && rm -f "$pid_file"
+    return 0
+  fi
+
+  kill "$pid"
+  rm -f "$pid_file"
+  echo "stopped kiro-gateway"
+}
+
+# Read KEY from the repo .env (last assignment wins; surrounding quotes stripped).
+dotenv_value() {
+  local key="$1" line
+  [[ -f "$repo_dir/.env" ]] || return 0
+  line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$repo_dir/.env" | tail -n 1)" || return 0
+  line="${line#*=}"
+  line="$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/')"
+  printf '%s' "$line"
+}
+
+# Fetch GET <path> from the gateway into the file $1 with friendly errors.
+# $2 = path (e.g. /v1/usage?refresh=false), $3 = endpoint name for the 404 hint.
+gateway_get() {
+  local out="$1" path="$2" name="$3"
+
+  local port base_url key status
+  port="${SERVER_PORT:-$(dotenv_value SERVER_PORT)}"
+  base_url="${KIRO_GATEWAY_URL:-http://127.0.0.1:${port:-8000}}"
+  key="${KIRO_GATEWAY_KEY:-$(dotenv_value PROXY_API_KEY)}"
+  if [[ -z "$key" ]]; then
+    echo "No proxy API key found. Set PROXY_API_KEY in $repo_dir/.env or export KIRO_GATEWAY_KEY." >&2
+    return 1
+  fi
+
+  status="$(curl -sS -m 30 -o "$out" -w '%{http_code}' \
+    "${base_url%/}${path}" -H "x-api-key: ${key}" -H "Authorization: Bearer ${key}" 2>/dev/null)" || status="000"
+
+  case "$status" in
+    200) ;;
+    000)
+      echo "Can't reach kiro-gateway at $base_url. Start it with: kiro-gateway start" >&2
+      return 1 ;;
+    401)
+      echo "kiro-gateway rejected the API key. Check PROXY_API_KEY in $repo_dir/.env (or KIRO_GATEWAY_KEY)." >&2
+      return 1 ;;
+    404)
+      echo "This kiro-gateway has no $name endpoint. Restart it to load the new code: kiro-gateway restart" >&2
+      return 1 ;;
+    *)
+      echo "kiro-gateway returned HTTP $status:" >&2
+      jq -r '.detail // .' "$out" 2>/dev/null >&2 || cat "$out" >&2
+      return 1 ;;
+  esac
+}
+
+show_models() {
+  local raw_json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) raw_json=true ;;
+      *) echo "kiro-gateway models: unknown option '$1'" >&2; return 2 ;;
+    esac
+    shift
+  done
+
+  local body
+  body="$(mktemp)"
+  trap 'rm -f "$body"' RETURN
+  gateway_get "$body" "/v1/models" "/v1/models" || return 1
+
+  if $raw_json; then
+    jq . "$body"
+    return 0
+  fi
+
+  # Rows: id <TAB> multiplier <TAB> description. Multiplier/description are empty
+  # when the gateway (old version) or Kiro doesn't provide them.
+  local width="${COLUMNS:-$(tput cols 2>/dev/null || echo 120)}"
+  jq -r '
+    [ .data[] | { id, m: (if (.credit_multiplier | type) == "number" then .credit_multiplier else "" end),
+                  u: (.rate_unit // "credit"), d: (.description // "-" | gsub("[\t\n]"; " ")) } ]
+    | .[] | [ .id, .m, .u, .d ] | @tsv
+  ' "$body" | awk -F'\t' -v width="$width" '
+    { id[NR] = $1; m[NR] = ($2 == "" ? "-" : sprintf("%.2fx %ss", $2, $3)); d[NR] = $4
+      if (length(id[NR]) > iw) iw = length(id[NR])
+      if (length(m[NR]) > mw) mw = length(m[NR]) }
+    END {
+      for (i = 1; i <= NR; i++) {
+        room = width - iw - mw - 4
+        desc = d[i]
+        if (room >= 20 && length(desc) > room) desc = substr(desc, 1, room - 3) "..."
+        printf "%-*s  %-*s  %s\n", iw, id[i], mw, m[i], desc
+      }
+    }'
+}
+
+show_usage() {
+  local refresh=false raw_json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --refresh) refresh=true ;;
+      --json) raw_json=true ;;
+      *) echo "kiro-gateway usage: unknown option '$1'" >&2; return 2 ;;
+    esac
+    shift
+  done
+
+  local body
+  body="$(mktemp)"
+  trap 'rm -f "$body"' RETURN
+  gateway_get "$body" "/v1/usage?refresh=${refresh}" "/v1/usage" || return 1
+
+  if $raw_json; then
+    jq . "$body"
+    return 0
+  fi
+
+  jq -r --argjson now "$(date +%s)" '
+    def num: if . == null then "?" elif . == (. | floor) then (. | floor | tostring) else (. * 100 | round / 100 | tostring) end;
+    def epoch: sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601;
+    def until($t): ($t - $now) as $s
+      | if $s <= 0 then "now"
+        else "in \($s / 86400 | floor)d \(($s % 86400) / 3600 | floor)h" end;
+    def bar($pct): ($pct / 5 | floor | if . > 20 then 20 elif . < 0 then 0 else . end) as $n
+      | "[" + ("#" * $n // "") + ("-" * (20 - $n) // "") + "]";
+    (.accounts | length) as $count
+    | .accounts[]
+    | (if $count > 1 then "== \(.account_id)\n" else "" end)
+      + if .status == "ok" then
+          (.usage) as $u
+          | "\($u.plan // "Unknown plan")"
+            + (if $u.resets_at then " · resets \($u.resets_at[0:10]) (\(until($u.resets_at | epoch)))" else "" end)
+            + (if .cached then " · cached" else "" end)
+            + "\n"
+            + ([ $u.resources[]
+                 | "\(.name // .resource_type // "Usage"): \(.used | num) / \(.limit | num)"
+                   + (if .percent_used != null then " (\(.percent_used)%) \(bar(.percent_used))" else "" end)
+                   + (if .remaining != null then "  \(.remaining | num) left" else "" end)
+                   + (if (.overage.used // 0) > 0 then "\n  overage: \(.overage.used | num) used, \(.overage.charges // 0) \(.overage.currency // "")" else "" end)
+               ] | join("\n"))
+            + "\nOverage: \(if $u.overage_enabled == true then "enabled" elif $u.overage_enabled == false then "disabled" else "unknown" end)"
+        else
+          "\(.status): \(.error // "unknown error")"
+        end
+  ' "$body"
+
+  # Non-zero exit if no account reported usage (handy for scripts)
+  jq -e 'any(.accounts[]; .status == "ok")' "$body" >/dev/null
+}
+
+show_logs() {
+  mkdir -p "$state_dir"
+  touch "$log_file"
+  tail -f "$log_file"
+}
+
+case "${1:-status}" in
+  start)
+    shift
+    [[ "${1:-}" == "--" ]] && shift
+    start_gateway "$@"
+    ;;
+  stop)
+    stop_gateway
+    ;;
+  restart)
+    shift
+    [[ "${1:-}" == "--" ]] && shift
+    stop_gateway
+    start_gateway "$@"
+    ;;
+  status)
+    show_status
+    ;;
+  logs)
+    show_logs
+    ;;
+  usage)
+    shift
+    show_usage "$@"
+    ;;
+  models)
+    shift
+    show_models "$@"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac
+

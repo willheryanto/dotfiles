@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: sql-values [FILE]
+
+Convert one value per line into a SQL IN list.
+Reads from stdin when FILE is omitted.
+EOF
+}
+
+case "$#" in
+  0)
+    exec 3<&0
+    ;;
+  1)
+    if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+      usage
+      exit 0
+    fi
+    exec 3<"$1"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+first=true
+while IFS= read -r line <&3 || [[ -n "$line" ]]; do
+  [[ "$line" == *$'\r' ]] && line=${line%$'\r'}
+  [[ -z "${line//[[:space:]]/}" ]] && continue
+
+  line=${line//\'/\'\'}
+  if [[ "$first" == true ]]; then
+    first=false
+    printf '('
+  else
+    printf ', '
+  fi
+  printf "'%s'" "$line"
+done
+
+[[ "$first" == true ]] || printf ')\n'

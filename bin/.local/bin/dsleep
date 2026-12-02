@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# dsleep: turn the display off and leave the system running.
+# Refuses when the system itself could sleep: caff stopped, or lid closed.
+set -euo pipefail
+
+if [[ "$(caff status)" != running* ]]; then
+  echo "caff is not running, the system could sleep too. Run: caff start" >&2
+  exit 1
+fi
+
+if [[ "$(ioreg -r -k AppleClamshellState -d 1)" == *'"AppleClamshellState" = Yes'* ]]; then
+  echo "lid is closed, the system could sleep too. Open it first" >&2
+  exit 1
+fi
+
+# Let go of the keyboard and mouse: any input turns the display back on.
+sleep 2
+pmset displaysleepnow

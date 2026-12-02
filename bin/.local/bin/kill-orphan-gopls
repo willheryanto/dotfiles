@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: kill-orphan-gopls
+
+Terminate orphaned plain gopls stdio servers. Editor-owned and MCP servers are ignored.
+EOF
+}
+
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 1
+      ;;
+  esac
+fi
+
+found=false
+
+while IFS= read -r pid; do
+  ppid="$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d '[:space:]')"
+  cmdline="$(ps -p "$pid" -o command= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+  [[ "$ppid" == "1" ]] || continue
+
+  case "$cmdline" in
+    gopls|*/gopls) ;;
+    *) continue ;;
+  esac
+
+  found=true
+  printf 'Killing orphaned gopls PID %s\n' "$pid"
+  kill "$pid"
+done < <(pgrep -x gopls 2>/dev/null || true)
+
+if [[ "$found" == false ]]; then
+  echo "No orphaned plain gopls processes found."
+fi

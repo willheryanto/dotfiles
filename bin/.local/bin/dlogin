@@ -1,0 +1,27 @@
+#!/bin/bash
+
+set -u
+set -e
+
+usage() {
+	cat <<EOF
+"Usage: $0 -r <region> -i <id>"
+EOF
+	exit 0
+}
+
+while getopts "r:i:" opt; do
+	case $opt in
+	r)
+		region=$OPTARG
+		;;
+	i)
+		id=$OPTARG
+		;;
+	*)
+		usage
+		;;
+	esac
+done
+
+aws ecr get-login-password --region "$region" | docker login -u AWS --password-stdin https://"$id".dkr.ecr."$region".amazonaws.com

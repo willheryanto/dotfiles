@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+
+set -u
+
+codex_dir="${CODEX_HOME:-$HOME/.codex}"
+session_index="$codex_dir/session_index.jsonl"
+found=0
+
+printf '%-8s %-8s %-10s %-12s %-24s %-8s %s\n' \
+  'PID' 'CHILD' 'TTY' 'ELAPSED' 'REPO' 'SESSION' 'TITLE'
+
+while IFS= read -r child_pid; do
+  lock_path=$(
+    /usr/sbin/lsof -Fn -p "$child_pid" 2>/dev/null |
+      sed -n "\\#^n$codex_dir/thread-writer-locks/.*\\.lock\$# { s/^n//; p; q; }"
+  )
+  [[ -n "$lock_path" ]] || continue
+
+  session_id=${lock_path##*/}
+  session_id=${session_id%.lock}
+  pgid=$(ps -p "$child_pid" -o pgid= 2>/dev/null | tr -d ' ')
+  [[ -n "$pgid" ]] || continue
+
+  tty=$(ps -p "$child_pid" -o tty= 2>/dev/null | xargs)
+  elapsed=$(ps -p "$child_pid" -o etime= 2>/dev/null | xargs)
+  cwd=$(
+    /usr/sbin/lsof -a -p "$child_pid" -d cwd -Fn 2>/dev/null |
+      sed -n 's/^n//p' |
+      head -n 1
+  )
+  repo=${cwd##*/}
+
+  title='(untitled)'
+  if [[ -f "$session_index" ]]; then
+    indexed_title=$(
+      /usr/bin/jq -r --arg id "$session_id" \
+        'select(.id == $id) | .thread_name' "$session_index" 2>/dev/null |
+        tail -n 1
+    )
+    [[ -n "$indexed_title" ]] && title=$indexed_title
+  fi
+
+  printf '%-8s %-8s %-10s %-12s %-24s %-8s %s\n' \
+    "$pgid" "$child_pid" "$tty" "$elapsed" "$repo" "${session_id:0:8}" "$title"
+  found=1
+done < <(/usr/bin/pgrep -x codex 2>/dev/null || true)
+
+if [[ "$found" -eq 0 ]]; then
+  printf '%s\n' 'No live Codex TUI sessions found.'
+fi

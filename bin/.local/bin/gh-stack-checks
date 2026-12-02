@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+command -v gh >/dev/null || {
+  echo "gh is required" >&2
+  exit 1
+}
+
+command -v jq >/dev/null || {
+  echo "jq is required" >&2
+  exit 1
+}
+
+stack_json=$(gh stack view --json)
+pr_list=$(jq -r '
+  .branches[]
+  | select(.pr.number != null)
+  | [.pr.number, .name]
+  | @tsv
+' <<<"$stack_json")
+
+parallel=false
+declare -a check_args
+for arg in "$@"; do
+  if [[ "$arg" == "--parallel" ]]; then
+    parallel=true
+  else
+    check_args+=("$arg")
+  fi
+done
+
+if [[ "$parallel" == false ]]; then
+  status=0
+  while IFS=$'\t' read -r pr branch; do
+    [[ -z "$pr" ]] && continue
+
+    printf '\n=== PR #%s (%s) ===\n' "$pr" "$branch"
+    if ! gh pr checks "$pr" "${check_args[@]}"; then
+      status=1
+    fi
+  done <<<"$pr_list"
+  exit "$status"
+fi
+
+status=0
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/gh-stack-checks.XXXXXX")
+trap 'rm -rf "$tmp_dir"' EXIT
+
+declare -a prs branches pids outputs
+count=0
+
+while IFS=$'\t' read -r pr branch; do
+  [[ -z "$pr" ]] && continue
+
+  count=$((count + 1))
+  prs[count]=$pr
+  branches[count]=$branch
+  outputs[count]="$tmp_dir/$count"
+  GH_FORCE_TTY=80 gh pr checks "$pr" "${check_args[@]}" >"${outputs[count]}" 2>&1 &
+  pids[count]=$!
+done <<<"$pr_list"
+
+for ((i = 1; i <= count; i++)); do
+  if ! wait "${pids[i]}"; then
+    status=1
+  fi
+
+  printf '\n=== PR #%s (%s) ===\n' "${prs[i]}" "${branches[i]}"
+  cat "${outputs[i]}"
+done
+
+exit "$status"

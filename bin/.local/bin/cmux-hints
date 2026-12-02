@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Vimium-style hints drawn directly on the focused cmux tab: type a label to copy the URL, UUID, path, ticket key,
+ARN, pod name or Claude Code inline code under it.
+
+skhd drives it (see `cmux-hints skhd`):
+  show      label every URL/UUID/path on the focused tab and enter the skhd `cmuxhints` mode
+  toggle    the hotkey inside the mode: remove the labels, or draw them if none are up
+  key K     handle one typed label character
+  exit      remove the labels and leave the mode (Esc)
+  restore   remove the labels (also runs whenever skhd returns to its default mode)
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+
+CMUX = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+SKHD = "/opt/homebrew/bin/skhd"
+SELF = os.path.abspath(__file__)
+STATE = os.path.expanduser("~/.cache/cmux-hints/state.json")
+HOTKEY = "cmd + shift - x"
+ENTER_MODE_KEY = "cmd + alt + ctrl + shift - f13"
+EXIT_MODE_KEY = "cmd + alt + ctrl + shift - f14"
+# Ghostty binds this to `write_screen_file:copy,vt`, which dumps the screen with its colours.
+DUMP_KEY = "cmd + alt + ctrl + shift - f15"
+TIMEOUT_SECONDS = 10
+ALPHABET = "asdfjklghqwertyuiopzxcvbnm"
+URL_CHARS = r"[\w\-.~:/?#\[\]@!$&'*+,;=%]"
+LINE_SUFFIX = r"(?::\d+(?::\d+)?(?:-\d+)?)?"  # keeps file:42, file:42:7 and file:76-78
+JIRA_PROJECTS = "PO|FX|SEC|PAY"
+# Claude Code (dark theme) draws inline code and plain code blocks in this colour; each such run gets a label.
+CODE_SGR = "\x1b[38;2;177;185;249m"
+PATTERNS = [
+    re.compile(r"https?://" + URL_CHARS + r"+"),
+    re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
+    # Absolute or ~/ file paths with at least two segments; the lookbehind skips URL paths and relative paths.
+    re.compile(r"(?<![\w/.:~-])~?/[\w.+@%-]+(?:/[\w.+@%-]+)+" + LINE_SUFFIX),
+    # Relative paths with at least two segments that are dot-led (.tmp/x, ./x, ../x) or end in a file extension
+    # (src/main.go), so prose like and/or or TCP/IP stays unlabelled.
+    re.compile(r"(?<![\w/.:~@%+-])(?:\.[\w.+@%-]*/[\w.+@%/-]*[\w+@%-]/?"
+               r"|[\w+@%-][\w.+@%-]*(?:/[\w.+@%-]+)*/[\w+@%-][\w.+@%-]*\.[A-Za-z]\w*)" + LINE_SUFFIX),
+    re.compile(r"(?<![\w/.-])(?:" + JIRA_PROJECTS + r")-\d+\b"),
+    re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d*:[\w/:.+=@-]*[\w+=@-]"),
+    # Kubernetes pod names: <name>-<replicaset or job hash>-<5-char suffix>.
+    re.compile(r"(?<![\w/.-])[a-z][a-z0-9-]*-(?=[a-z0-9]*\d)[a-z0-9]{8,10}-[a-z0-9]{5}(?![\w-])"),
+]
+URL_CONT = re.compile(r"^\s*(" + URL_CHARS + r"+)")
+HINT_STYLE = "\x1b[1;38;2;0;0;0;48;2;255;196;0m"
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+OSC = re.compile(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)")
+
+
+def cmux(*args):
+    return subprocess.run([CMUX, *args], capture_output=True, text=True, check=True).stdout
+
+
+def cells(s):
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def find_hits(lines, width):
+    hits = []
+    for row, line in enumerate(lines):
+        for pat in PATTERNS:
+            for m in pat.finditer(line):
+                text, r, end = m.group(0), row, m.end()
+                if "/" in text:
+                    while end == len(lines[r]) == width and r + 1 < len(lines):
+                        cont = URL_CONT.match(lines[r + 1])
+                        if not cont:
+                            break
+                        text, r, end = text + cont.group(1), r + 1, cont.end()
+                    text = text.rstrip(".,;:!?)]'")
+                hits.append((row, m.start(), text))
+    return hits
+
+
+def code_hits(lines, styled, width):
+    """Runs drawn in CODE_SGR. A run that ends a row continues on the next row when the renderer wrapped it there,
+    i.e. the next row's first word would not have fit."""
+    if not styled:
+        return []
+
+    def runs(row):
+        line = styled[row] if row < len(styled) else []
+        if "".join(c for _, c in line) != lines[row]:
+            return []
+        return [m.span() for m in re.finditer("1+", "".join("1" if CODE_SGR in s else "0" for s, _ in line))]
+
+    hits, joined = [], set()
+    for row in range(min(len(styled), len(lines))):
+        for start, end in runs(row):
+            if (row, start) in joined:
+                continue
+            text, r, begin = lines[row][start:end], row, start
+            while end >= len(lines[r].rstrip()) and r + 1 < len(lines) and lines[r + 1].strip():
+                nxt, used = lines[r + 1], cells(lines[r].rstrip())
+                lead = len(nxt) - len(nxt.lstrip())
+                cont = next(((s, e) for s, e in runs(r + 1) if s <= lead < e), None)
+                if not cont or used + 1 + cells(nxt.split()[0]) <= width:
+                    break
+                # Two rows that are code from indent to end are separate code-block lines, not one wrapped span.
+                if begin <= len(lines[r]) - len(lines[r].lstrip()) and cont[1] >= len(nxt.rstrip()):
+                    break
+                joined.add((r + 1, cont[0]))
+                text = text.rstrip() + (" " if used < width else "") + nxt[lead:cont[1]]
+                r, begin, end = r + 1, cont[0], cont[1]
+            if len(text.strip()) > 1:
+                hits.append((row, start + len(text) - len(text.lstrip()), text.strip()))
+    return hits
+
+
+def make_labels(texts):
+    """Prefix-free labels: single letters first, then two-letter labels behind as few prefix letters as needed."""
+    n, size, heads = len(texts), len(ALPHABET), 0
+    while heads < size and size - heads + heads * size < n:
+        heads += 1
+    pool = list(ALPHABET[:size - heads]) + [a + b for a in ALPHABET[size - heads:] for b in ALPHABET]
+    return dict(zip(texts, pool))
+
+
+def paint(marks):
+    """marks: [(row, col, text, style)] -> escapes that draw them with cursor and attributes saved around."""
+    return "\x1b7" + "".join(f"\x1b[{r + 1};{c + 1}H{style}{t}\x1b[0m" for r, c, t, style in marks) + "\x1b8"
+
+
+def write_tty(tty, data):
+    with open(tty, "w") as f:
+        f.write(data)
+
+
+def locked_state():
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    f = open(STATE, "a+")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def load_state(f):
+    f.seek(0)
+    raw = f.read()
+    return json.loads(raw) if raw else None
+
+
+def save_state(f, state):
+    f.seek(0)
+    f.truncate()
+    if state:
+        f.write(json.dumps(state))
+    f.flush()
+
+
+def focused_target():
+    focused = json.loads(cmux("identify"))["focused"]
+    if focused.get("surface_type") != "terminal":
+        return None
+    ws, surface = focused["workspace_ref"], focused["surface_ref"]
+    m = re.search(re.escape(surface) + r"\b.*?tty=(ttys\d+)", cmux("tree", "--workspace", ws))
+    return (ws, surface, "/dev/" + m.group(1)) if m else None
+
+
+def styled_screen():
+    """The focused screen's lines as [(sgr_state, char), ...] per line, or None if Ghostty doesn't answer.
+    Ghostty only reports the dump through the clipboard, so the user's text clipboard is put back."""
+    saved = subprocess.run(["pbpaste"], capture_output=True).stdout
+    subprocess.run([SKHD, "-k", DUMP_KEY])
+    path, deadline = "", time.time() + 0.4
+    while time.time() < deadline and not (path.endswith("/screen.txt") and path.encode() != saved
+                                          and os.path.isfile(path)):
+        time.sleep(0.01)
+        path = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout
+    subprocess.run(["pbcopy"], input=saved)
+    # Without a fresh dump path, `path` is whatever the user had copied: never treat it as the dump (it gets rmtree'd).
+    if not (path.endswith("/screen.txt") and path.encode() != saved and os.path.isfile(path)):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        dump = OSC.sub("", f.read())
+    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    screen = []
+    for line in dump.replace("\r\n", "\n").split("\n"):
+        state, chars = "", []
+        for token in re.split(r"(\x1b\[[0-9;:]*m)", line):
+            if SGR.fullmatch(token):
+                state = "" if token in ("\x1b[0m", "\x1b[m") else state + token
+            else:
+                chars += [(state, c) for c in token]
+        screen.append(chars)
+    return screen
+
+
+def original_cells(styled, row, start, length, plain):
+    """The exact escapes that redraw the cells a label covers."""
+    line = styled[row] if styled and row < len(styled) else []
+    if "".join(c for _, c in line[start:start + length]) != plain:
+        return plain
+    return "".join(f"\x1b[0m{state}{c}" for state, c in line[start:start + length])
+
+
+def show():
+    target = focused_target()
+    if not target:
+        return
+    ws, surface, tty = target
+    with locked_state() as f:
+        if load_state(f):
+            return
+        lines = cmux("read-screen", "--workspace", ws, "--surface", surface).split("\n")
+        cols = int(subprocess.run(["stty", "-f", tty, "size"], capture_output=True, text=True).stdout.split()[1])
+        styled = styled_screen()
+        hits = find_hits(lines, cols) + code_hits(lines, styled, cols)
+        # One hit per start cell (the longest text wins), in screen order so the bottom-most get the shortest labels.
+        hits = sorted({(r, c): (r, c, t) for r, c, t in sorted(hits, key=lambda h: len(h[2]))}.values())
+        labels = make_labels(list(dict.fromkeys(text for _, _, text in reversed(hits))))
+        if not labels:
+            return
+        # read-screen joins soft-wrapped rows, so map each logical line back to its first screen row.
+        first_row, r = [], 0
+        for line in lines:
+            first_row.append(r)
+            r += max(1, -(-cells(line) // cols))
+        marks = []
+        for row, start, text in hits:
+            label, offset = labels[text], cells(lines[row][:start])
+            marks.append({"row": first_row[row] + offset // cols, "col": offset % cols, "label": label, "text": text,
+                          "orig": original_cells(styled, row, start, len(label), lines[row][start:start + len(label)])})
+        token = os.urandom(4).hex()
+        save_state(f, {"token": token, "tty": tty, "surface": surface, "marks": marks, "typed": ""})
+        write_tty(tty, paint([(m["row"], m["col"], m["label"], HINT_STYLE) for m in marks]))
+    subprocess.run([SKHD, "-k", ENTER_MODE_KEY])
+    subprocess.Popen([sys.executable, SELF, "watchdog", token], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def toggle():
+    with locked_state() as f:
+        showing = load_state(f) is not None
+    if showing:
+        exit_mode()
+    else:
+        show()
+
+
+def key(ch):
+    with locked_state() as f:
+        state = load_state(f)
+        if not state:
+            return
+        typed = state["typed"] + ch
+        labels = {m["label"]: m["text"] for m in state["marks"]}
+        if typed not in labels:
+            state["typed"] = typed if any(l.startswith(typed) for l in labels) else ""
+            save_state(f, state)
+            return
+        subprocess.run(["pbcopy"], input=labels[typed], text=True, check=True)
+    exit_mode()
+
+
+def exit_mode():
+    restore()
+    subprocess.run([SKHD, "-k", EXIT_MODE_KEY])
+
+
+def restore():
+    with locked_state() as f:
+        state = load_state(f)
+        save_state(f, None)
+    if state:
+        try:
+            write_tty(state["tty"], paint([(m["row"], m["col"], m["orig"], "") for m in state["marks"]]))
+        except OSError:
+            pass
+
+
+def watchdog(token):
+    # Keep the mode tied to the labelled tab: leave it on timeout or as soon as cmux focus moves elsewhere.
+    deadline = time.time() + TIMEOUT_SECONDS
+    while time.time() < deadline:
+        time.sleep(0.25)
+        with locked_state() as f:
+            state = load_state(f)
+        if not state or state["token"] != token:
+            return
+        if json.loads(cmux("identify"))["focused"].get("surface_ref") != state["surface"]:
+            break
+    exit_mode()
+
+
+def skhd_config():
+    def cmux_only(keysym, command):
+        return [f"cmuxhints < {keysym} [", f'    "cmux" : {SELF} {command}', "]"]
+
+    lines = [
+        f"# cmux-hints: {HOTKEY} labels URLs/UUIDs on the focused cmux tab, type a label to copy it",
+        f":: default : {SELF} restore",
+        ":: cmuxhints",
+        f"{HOTKEY} [",
+        f'    "cmux" : {SELF} show',
+        "]",
+        f"{ENTER_MODE_KEY} ; cmuxhints",
+        f"cmuxhints < {EXIT_MODE_KEY} ; default",
+    ]
+    lines += cmux_only("escape", "exit")
+    lines += cmux_only(HOTKEY, "toggle")
+    for c in ALPHABET:
+        lines += cmux_only(c, f"key {c}")
+    print("\n".join(lines))
+
+
+def main():
+    cmd, *rest = sys.argv[1:] or ["show"]
+    {"show": show, "toggle": toggle, "key": key, "exit": exit_mode, "restore": restore, "watchdog": watchdog,
+     "skhd": skhd_config}[cmd](*rest)
+
+
+if __name__ == "__main__":
+    main()

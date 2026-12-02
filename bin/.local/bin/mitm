@@ -1,0 +1,962 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PROXY_HOST="127.0.0.1"
+PROXY_PORT="8080"
+NETWORK_SERVICE="Wi-Fi"
+CERT_PATH="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+DEFAULT_IGNORE_HOSTS="amazonaws\.com|anthropic\.com|claude\.ai|claude\.com|kiro\.dev|icloud\.com|apple\.com|mzstatic\.com|cdn-apple\.com|datadoghq\.com|obsidian\.md"
+MITM_PID_FILE="/tmp/mitm_capture.pid"
+MITM_STARTUP_LOG="/tmp/mitm_capture.log"
+CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME_PROFILE="$HOME/.config/mitm/chrome-profile"
+
+usage() {
+  cat <<'EOF'
+Usage: mitm <command> [options]
+
+Commands:
+  start [file]       Start mitmdump (saves to ./flows by default); no system proxy
+  start --web [file] Start mitmweb (web UI at :8081)
+  start --tokens-only  Do not save flows (a login body holds the password)
+  browser [url]      Open mitm's own Chrome profile (~/.config/mitm/chrome-profile)
+                     through the capture; quit it (Cmd-Q) when done
+  stop               Disable proxy + stop capture
+  status             Show proxy + capture state
+
+  proxy start        Trust CA cert + enable system proxy
+  proxy stop         Disable system proxy
+  cert remove        Remove CA cert from System keychain
+
+  convert <file>     Convert .flow file to filtered JSONL
+  dump <file> [dir]  Export flows as individual diff-friendly files
+  auth <file>        Extract unique auth headers from .flow file to stdout
+  init --from-flows <file>  Analyze flows and write capture config to .mitm.json
+EOF
+}
+
+resolve_host_filter() {
+  local -n _allow_ref=$1
+  local -n _ignore_ref=$2
+
+  _allow_ref=""
+  _ignore_ref=""
+
+  if [[ ! -f ".mitm.json" ]]; then
+    _ignore_ref="$DEFAULT_IGNORE_HOSTS"
+    return
+  fi
+
+  local hosts ignore_hosts watch_domains
+
+  hosts=$(python3 -c "
+import json, sys
+with open('.mitm.json') as f:
+    cfg = json.load(f)
+capture = cfg.get('capture', {})
+hosts = capture.get('hosts', [])
+if hosts:
+    print('|'.join(h.replace('*.', '').replace('.', r'\.') for h in hosts))
+" 2>/dev/null)
+
+  if [[ -n "$hosts" ]]; then
+    _allow_ref="$hosts"
+    ignore_hosts=$(python3 -c "
+import json
+with open('.mitm.json') as f:
+    cfg = json.load(f)
+ignore = cfg.get('capture', {}).get('ignore', [])
+if ignore:
+    print('|'.join(h.replace('.', r'\.') for h in ignore))
+" 2>/dev/null)
+    if [[ -n "$ignore_hosts" ]]; then
+      _ignore_ref="$ignore_hosts"
+    fi
+    return
+  fi
+
+  watch_domains=$(python3 -c "
+import json
+with open('.mitm.json') as f:
+    cfg = json.load(f)
+watch = cfg.get('watch', {})
+if not watch:
+    sys.exit(0)
+domains = set()
+for rule in watch.values():
+    d = rule.get('domain', '')
+    if d:
+        parts = d.split('.')
+        domains.add('.'.join(parts[-2:]))
+if domains:
+    print('|'.join(d.replace('.', r'\.') for d in sorted(domains)))
+" 2>/dev/null)
+
+  if [[ -n "$watch_domains" ]]; then
+    _allow_ref="$watch_domains"
+    echo "inferred capture: $watch_domains (from watch domains)"
+    return
+  fi
+
+  _ignore_ref="$DEFAULT_IGNORE_HOSTS"
+}
+
+trust_cert() {
+  if [[ ! -f "$CERT_PATH" ]]; then
+    echo "error: mitmproxy CA cert not found at $CERT_PATH"
+    echo "run 'mitm start' once first to generate it"
+    exit 1
+  fi
+
+  if security find-certificate -c mitmproxy /Library/Keychains/System.keychain &>/dev/null; then
+    return 0
+  fi
+
+  echo "trusting mitmproxy CA cert (requires sudo)..."
+  sudo security add-trusted-cert -d -r trustRoot \
+    -k /Library/Keychains/System.keychain "$CERT_PATH"
+}
+
+proxy_enabled() {
+  local http_enabled https_enabled
+  http_enabled=$(networksetup -getwebproxy "$NETWORK_SERVICE" | grep "^Enabled" | awk '{print $2}')
+  https_enabled=$(networksetup -getsecurewebproxy "$NETWORK_SERVICE" | grep "^Enabled" | awk '{print $2}')
+
+  [[ "$http_enabled" == "Yes" && "$https_enabled" == "Yes" ]]
+}
+
+# Only the capture this script started (pid file): another tool's mitmdump is not ours.
+capture_running() {
+  [[ -f "$MITM_PID_FILE" ]] && capture_pid_is_running "$(<"$MITM_PID_FILE")"
+}
+
+capture_pid() {
+  cat "$MITM_PID_FILE"
+}
+
+capture_pid_is_running() {
+  local pid="$1"
+  local process_command
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  process_command=$(ps -p "$pid" -o command= 2>/dev/null || true)
+  [[ "$process_command" == *mitmdump* || "$process_command" == *mitmweb* ]] || return 1
+  [[ "$process_command" == *"--listen-port $PROXY_PORT"* ]]
+}
+
+capture_type_for_pid() {
+  local pid="$1"
+  local process_command
+
+  process_command=$(ps -p "$pid" -o command= 2>/dev/null || true)
+  if [[ "$process_command" == *mitmweb* ]]; then
+    echo "mitmweb"
+  else
+    echo "mitmdump"
+  fi
+}
+
+cleanup_capture_files() {
+  rm -f "$MITM_PID_FILE" "$MITM_STARTUP_LOG"
+}
+
+capture_type() {
+  if capture_running; then
+    capture_type_for_pid "$(capture_pid)"
+  else
+    echo "none"
+  fi
+}
+
+show_status() {
+  if proxy_enabled; then
+    echo "proxy: enabled ($PROXY_HOST:$PROXY_PORT)"
+  else
+    echo "proxy: disabled"
+  fi
+
+  local type
+  type=$(capture_type)
+  if [[ "$type" != "none" ]]; then
+    echo "capture: $type (pid $(capture_pid))"
+  else
+    echo "capture: stopped"
+  fi
+}
+
+start_proxy() {
+  trust_cert
+
+  if proxy_enabled; then
+    echo "proxy already enabled"
+    return 0
+  fi
+
+  networksetup -setwebproxy "$NETWORK_SERVICE" "$PROXY_HOST" "$PROXY_PORT"
+  networksetup -setsecurewebproxy "$NETWORK_SERVICE" "$PROXY_HOST" "$PROXY_PORT"
+  echo "proxy enabled ($PROXY_HOST:$PROXY_PORT)"
+}
+
+stop_proxy() {
+  if ! proxy_enabled; then
+    echo "proxy already disabled"
+    return 0
+  fi
+
+  networksetup -setwebproxystate "$NETWORK_SERVICE" off
+  networksetup -setsecurewebproxystate "$NETWORK_SERVICE" off
+  echo "proxy disabled"
+}
+
+remove_cert() {
+  if ! security find-certificate -c mitmproxy /Library/Keychains/System.keychain &>/dev/null; then
+    echo "mitmproxy cert not found in System keychain"
+    return 0
+  fi
+
+  echo "removing mitmproxy CA cert (requires sudo)..."
+  sudo security delete-certificate -c mitmproxy /Library/Keychains/System.keychain
+  echo "cert removed"
+}
+
+start_capture() {
+  local use_web=false
+  local save_file="flows"
+  local tokens_only=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --web) use_web=true; shift ;;
+      --tokens-only) tokens_only=true; shift ;;
+      *) save_file="$1"; shift ;;
+    esac
+  done
+
+  if capture_running; then
+    echo "$(capture_type) already running (pid $(capture_pid))"
+    return 0
+  fi
+
+  if lsof -nP -iTCP:"$PROXY_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "error: port $PROXY_PORT is in use by another process:" >&2
+    lsof -nP -iTCP:"$PROXY_PORT" -sTCP:LISTEN >&2 || true
+    return 1
+  fi
+
+  cleanup_capture_files
+
+  local allow_hosts ignore_hosts
+  resolve_host_filter allow_hosts ignore_hosts
+
+  local filter_args=()
+  if [[ -n "$allow_hosts" ]]; then
+    filter_args+=(--allow-hosts "$allow_hosts")
+    echo "allow: $allow_hosts"
+  fi
+  if [[ -n "$ignore_hosts" ]]; then
+    filter_args+=(--ignore-hosts "$ignore_hosts")
+  fi
+
+  local addon_args=()
+  if [[ -f ".mitm.json" ]]; then
+    local watch_script
+    watch_script=$(mktemp /tmp/mitm_watch_XXXXXX)
+    generate_watch_script "$watch_script"
+    addon_args=(-s "$watch_script")
+    echo "watching: .mitm.json → .env"
+  fi
+
+  local save_args=(--save-stream-file "$save_file")
+  if [[ "$tokens_only" == true ]]; then
+    save_args=()
+  fi
+
+  local capture_name
+  local capture_command=()
+  if [[ "$use_web" == true ]]; then
+    capture_name="mitmweb"
+  else
+    capture_name="mitmdump"
+  fi
+  capture_command=("$capture_name" --listen-host "$PROXY_HOST" --listen-port "$PROXY_PORT" "${save_args[@]}" "${filter_args[@]}" "${addon_args[@]}")
+
+  umask 077
+  : > "$MITM_STARTUP_LOG"
+  nohup "${capture_command[@]}" >"$MITM_STARTUP_LOG" 2>&1 &
+  local started_pid=$!
+  printf '%s\n' "$started_pid" > "$MITM_PID_FILE"
+  disown 2>/dev/null || true
+
+  local ready=false
+  local attempt
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    if ! kill -0 "$started_pid" 2>/dev/null; then
+      echo "error: $capture_name exited before $PROXY_HOST:$PROXY_PORT was ready" >&2
+      tail -n 20 "$MITM_STARTUP_LOG" >&2 || true
+      cleanup_capture_files
+      return 1
+    fi
+    if lsof -nP -iTCP:"$PROXY_PORT" -sTCP:LISTEN >/dev/null 2>&1 &&
+      kill -0 "$started_pid" 2>/dev/null; then
+      ready=true
+      break
+    fi
+    if (( attempt < 29 )); then
+      sleep 0.1
+    fi
+  done
+
+  if [[ "$ready" != true ]]; then
+    kill "$started_pid" 2>/dev/null || true
+    echo "error: $capture_name did not listen on $PROXY_HOST:$PROXY_PORT within 3 seconds" >&2
+    tail -n 20 "$MITM_STARTUP_LOG" >&2 || true
+    cleanup_capture_files
+    return 1
+  fi
+
+  if [[ "$use_web" == true ]]; then
+    echo "mitmweb started (pid $started_pid)"
+    echo "web UI: http://localhost:8081"
+  else
+    echo "mitmdump started (pid $started_pid)"
+  fi
+
+  if [[ "$tokens_only" == true ]]; then
+    echo "not saving flows (--tokens-only)"
+  else
+    echo "saving to: $save_file"
+  fi
+}
+
+# A Chrome with mitm's own profile dir: no cookies or accounts from any other
+# browser. The profile is kept, so a site remembers this browser.
+open_browser() {
+  if ! capture_running; then
+    echo "error: capture is not running; run 'mitm start' first" >&2
+    return 1
+  fi
+
+  if [[ ! -x "$CHROME_BIN" ]]; then
+    echo "error: Chrome not found at $CHROME_BIN" >&2
+    return 1
+  fi
+
+  (umask 077; mkdir -p "$CHROME_PROFILE")
+
+  echo "opening mitm's Chrome profile via $PROXY_HOST:$PROXY_PORT; quit it (Cmd-Q) when done"
+  "$CHROME_BIN" --user-data-dir="$CHROME_PROFILE" \
+    --proxy-server="$PROXY_HOST:$PROXY_PORT" --no-first-run --no-default-browser-check \
+    "$@" >/dev/null 2>&1 || true
+  echo "browser closed"
+}
+
+generate_watch_script() {
+  local script_path="$1"
+  local config_path
+  config_path="$(pwd)/.mitm.json"
+  local env_path
+  env_path="$(pwd)/.env"
+
+  cat > "$script_path" <<PYTHON
+import json
+import os
+
+CONFIG_PATH = "$config_path"
+ENV_PATH = "$env_path"
+
+with open(CONFIG_PATH) as f:
+    config = json.load(f)
+
+watch_rules = config.get("watch", {})
+
+request_header_rules = {}
+response_body_rules = {}
+
+for env_key, rule in watch_rules.items():
+    source = rule.get("source", "request_header")
+    if source == "request_header":
+        request_header_rules[env_key] = rule
+    elif source == "response_body":
+        response_body_rules[env_key] = rule
+
+def read_env():
+    if not os.path.exists(ENV_PATH):
+        return {}
+    env = {}
+    with open(ENV_PATH) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            env[key.strip()] = value.strip()
+    return env
+
+def write_env(env):
+    with open(ENV_PATH, "w") as f:
+        for key, value in env.items():
+            f.write(f"{key}={value}\n")
+
+def request(flow):
+    host = flow.request.host
+    for env_key, rule in request_header_rules.items():
+        if rule["domain"] not in host:
+            continue
+        path_contains = rule.get("path_contains")
+        if path_contains and path_contains not in flow.request.url:
+            continue
+        header_name = rule.get("header", "authorization")
+        if header_name.lower() == "cookie":
+            value = "; ".join(flow.request.headers.get_all("cookie"))
+        else:
+            value = flow.request.headers.get(header_name, "")
+        if not value:
+            continue
+        strip = rule.get("strip", "")
+        if strip and value.startswith(strip):
+            value = value[len(strip):]
+        env = read_env()
+        if env.get(env_key) == value:
+            continue
+        env[env_key] = value
+        write_env(env)
+
+def response(flow):
+    if not flow.response or not flow.response.content:
+        return
+    host = flow.request.host
+    for env_key, rule in response_body_rules.items():
+        if rule["domain"] not in host:
+            continue
+        method = rule.get("method")
+        if method and flow.request.method != method:
+            continue
+        path_contains = rule.get("path_contains")
+        if path_contains and path_contains not in flow.request.url:
+            continue
+        try:
+            body = json.loads(flow.response.content)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        json_path = rule.get("json_path", "")
+        value = body
+        for segment in json_path.split("."):
+            if isinstance(value, dict):
+                value = value.get(segment, "")
+            else:
+                value = ""
+                break
+        if not value or not isinstance(value, str):
+            continue
+        must_start_with = rule.get("must_start_with")
+        if must_start_with and not value.startswith(must_start_with):
+            continue
+        strip = rule.get("strip", "")
+        if strip and value.startswith(strip):
+            value = value[len(strip):]
+        env = read_env()
+        if env.get(env_key) == value:
+            continue
+        env[env_key] = value
+        write_env(env)
+PYTHON
+}
+
+stop_capture() {
+  if [[ -f "$MITM_PID_FILE" ]]; then
+    local started_pid
+    started_pid=$(<"$MITM_PID_FILE")
+    if capture_pid_is_running "$started_pid"; then
+      local type
+      type=$(capture_type_for_pid "$started_pid")
+      kill "$started_pid" 2>/dev/null || true
+      sleep 0.5
+      cleanup_capture_files
+      echo "$type stopped"
+    else
+      cleanup_capture_files
+      echo "capture is not running"
+    fi
+    return 0
+  fi
+
+  cleanup_capture_files
+  echo "capture is not running"
+}
+
+extract_auth() {
+  local input=""
+  local silent=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --silent) silent=true; shift ;;
+      *) input="$1"; shift ;;
+    esac
+  done
+
+  if [[ -z "$input" ]]; then
+    echo "usage: mitm auth <file> [--silent]" >&2
+    exit 1
+  fi
+  if [[ ! -f "$input" ]]; then
+    echo "error: file not found: $input" >&2
+    exit 1
+  fi
+
+  local script
+  script=$(mktemp /tmp/mitm_auth_XXXXXX)
+  trap "rm -f '$script'" EXIT
+
+  cat > "$script" <<PYTHON
+import sys
+import os
+
+silent = os.environ.get("MITM_SILENT", "") == "1"
+seen = set()
+
+def request(flow):
+    auth = flow.request.headers.get("authorization", "")
+    if auth and auth not in seen:
+        seen.add(auth)
+        if silent:
+            print(auth, flush=True)
+        else:
+            print(f"{flow.request.host}  {auth}", flush=True)
+PYTHON
+
+  local env_silent="0"
+  if [[ "$silent" == true ]]; then
+    env_silent="1"
+  fi
+
+  MITM_SILENT="$env_silent" mitmdump -q -r "$input" -s "$script" --set flow_detail=0 2>/dev/null
+}
+
+convert_flows() {
+  local input="${1:-}"
+  if [[ -z "$input" ]]; then
+    echo "usage: mitm convert <file>" >&2
+    exit 1
+  fi
+  if [[ ! -f "$input" ]]; then
+    echo "error: file not found: $input" >&2
+    exit 1
+  fi
+
+  local output="${input%.flow}.jsonl"
+  if [[ "$output" == "$input.jsonl" ]]; then
+    output="${input}.jsonl"
+  fi
+
+  local script
+  script=$(mktemp /tmp/mitm_convert_XXXXXX)
+  trap "rm -f '$script'" EXIT
+
+  local ignore_subdomains=""
+  if [[ -f ".mitm.json" ]]; then
+    ignore_subdomains=$(python3 -c "
+import json
+with open('.mitm.json') as f:
+    cfg = json.load(f)
+ignore = cfg.get('capture', {}).get('ignore', [])
+if ignore:
+    print(','.join(ignore))
+" 2>/dev/null)
+  fi
+
+  cat > "$script" <<PYTHON
+import json
+import os
+
+OUTPUT_PATH = os.environ["MITM_OUTPUT"]
+
+SKIP_CONTENT_TYPES = ("image/", "font/", "text/css", "text/javascript", "application/javascript")
+SKIP_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico")
+IGNORE_SUBDOMAINS = tuple(s for s in "$ignore_subdomains".split(",") if s)
+
+count = 0
+outfile = open(OUTPUT_PATH, "w")
+
+def response(flow):
+    global count
+    url = flow.request.pretty_url
+    host = flow.request.host
+
+    if any(url.split("?")[0].endswith(ext) for ext in SKIP_EXTENSIONS):
+        return
+    if any(host == sub or host.endswith("." + sub) for sub in IGNORE_SUBDOMAINS):
+        return
+
+    content_type = flow.response.headers.get("content-type", "")
+    if any(ct in content_type for ct in SKIP_CONTENT_TYPES):
+        return
+
+    entry = {
+        "method": flow.request.method,
+        "url": url,
+        "status": flow.response.status_code,
+    }
+
+    auth = flow.request.headers.get("authorization", "")
+    if auth:
+        entry["auth"] = auth[:50] + "..." if len(auth) > 50 else auth
+
+    if flow.request.content:
+        try:
+            entry["request_body"] = json.loads(flow.request.content)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = flow.request.content.decode("utf-8", errors="replace")
+            if len(body) < 2000:
+                entry["request_body"] = body
+
+    if flow.response.content:
+        try:
+            entry["response_body"] = json.loads(flow.response.content)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            body = flow.response.content.decode("utf-8", errors="replace")
+            if len(body) < 2000:
+                entry["response_body"] = body
+
+    outfile.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    count += 1
+
+def done():
+    outfile.close()
+    print(f"{count} requests → {OUTPUT_PATH}")
+PYTHON
+
+  MITM_OUTPUT="$output" mitmdump -q -r "$input" -s "$script" --set flow_detail=0 2>/dev/null
+}
+
+init_from_flows() {
+  local input="${1:-}"
+  if [[ -z "$input" ]]; then
+    echo "usage: mitm init --from-flows <file>" >&2
+    exit 1
+  fi
+  if [[ ! -f "$input" ]]; then
+    echo "error: file not found: $input" >&2
+    exit 1
+  fi
+
+  local ext="${input##*.}"
+  local hosts_json
+
+  if [[ "$ext" == "jsonl" ]]; then
+    hosts_json=$(python3 -c "
+import json, sys
+from collections import Counter
+
+counts = Counter()
+with open('$input') as f:
+    for line in f:
+        try:
+            obj = json.loads(line)
+            url = obj.get('url', '')
+            parts = url.split('/')
+            if len(parts) >= 3:
+                counts[parts[2]] += 1
+        except (json.JSONDecodeError, ValueError):
+            continue
+
+results = []
+for host, count in counts.most_common():
+    parts = host.split('.')
+    root = '.'.join(parts[-2:]) if len(parts) >= 2 else host
+    results.append({'host': host, 'root': root, 'count': count})
+
+print(json.dumps(results))
+")
+  else
+    local script
+    script=$(mktemp /tmp/mitm_init_XXXXXX)
+    trap "rm -f '$script'" EXIT
+
+    cat > "$script" <<'PYTHON'
+import json
+import os
+from collections import Counter
+
+counts = Counter()
+
+def response(flow):
+    counts[flow.request.host] += 1
+
+def done():
+    results = []
+    for host, count in counts.most_common():
+        parts = host.split(".")
+        root = ".".join(parts[-2:]) if len(parts) >= 2 else host
+        results.append({"host": host, "root": root, "count": count})
+    print(json.dumps(results))
+PYTHON
+
+    hosts_json=$(mitmdump -q -r "$input" -s "$script" --set flow_detail=0 2>/dev/null)
+  fi
+
+  python3 -c "
+import json, sys, os
+
+hosts_data = json.loads('''$hosts_json''')
+
+root_counts = {}
+for entry in hosts_data:
+    root = entry['root']
+    root_counts.setdefault(root, 0)
+    root_counts[root] += entry['count']
+
+print('Hosts found:')
+print()
+for entry in hosts_data:
+    print(f\"  {entry['host']:<40} {entry['count']:>4} reqs\")
+print()
+print('Root domains:')
+for root, count in sorted(root_counts.items(), key=lambda x: -x[1]):
+    print(f\"  *.{root:<38} {count:>4} reqs\")
+print()
+
+top_roots = [r for r, _ in sorted(root_counts.items(), key=lambda x: -x[1])]
+capture = {'hosts': ['*.' + r for r in top_roots]}
+
+config_path = '.mitm.json'
+if os.path.exists(config_path):
+    with open(config_path) as f:
+        config = json.load(f)
+else:
+    config = {}
+
+config['capture'] = capture
+
+with open(config_path, 'w') as f:
+    json.dump(config, f, indent=2)
+    f.write('\n')
+
+hosts_str = ', '.join(capture['hosts'])
+print(f'Wrote capture config to .mitm.json:')
+print(f'  hosts: {hosts_str}')
+print()
+print('Edit .mitm.json to remove unwanted roots or add capture.ignore entries.')
+"
+}
+
+dump_flows() {
+  local input="${1:-}"
+  local outdir="${2:-}"
+
+  if [[ -z "$input" ]]; then
+    echo "usage: mitm dump <flows_file> [output_dir]" >&2
+    echo "" >&2
+    echo "Exports each request/response into individual diff-friendly files." >&2
+    echo "POST bodies are decoded as sorted key=value lines." >&2
+    echo "Response HTML is always saved (for document-navigation sites)." >&2
+    exit 1
+  fi
+  if [[ ! -f "$input" ]]; then
+    echo "error: file not found: $input" >&2
+    exit 1
+  fi
+
+  if [[ -z "$outdir" ]]; then
+    outdir="${input%.*}_dump"
+  fi
+
+  mkdir -p "$outdir"
+
+  local capture_hosts=""
+  if [[ -f ".mitm.json" ]]; then
+    capture_hosts=$(python3 -c "
+import json
+with open('.mitm.json') as f:
+    cfg = json.load(f)
+hosts = cfg.get('capture', {}).get('hosts', [])
+if hosts:
+    print(','.join(h.replace('*.', '') for h in hosts))
+" 2>/dev/null)
+  fi
+
+  local script
+  script=$(mktemp /tmp/mitm_dump_XXXXXX.py)
+  trap "rm -f '$script'" EXIT
+
+  cat > "$script" <<'PYTHON'
+import json
+import os
+import sys
+from urllib.parse import parse_qs, urlparse
+
+DUMP_DIR = os.environ["MITM_DUMP_DIR"]
+CAPTURE_HOSTS = [h.strip() for h in os.environ.get("MITM_CAPTURE_HOSTS", "").split(",") if h.strip()]
+
+SKIP_CONTENT_TYPES = ("image/", "font/", "text/css", "text/javascript", "application/javascript")
+SKIP_EXTENSIONS = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico", ".map")
+
+os.makedirs(DUMP_DIR, exist_ok=True)
+count = 0
+
+
+def matches_host(host):
+    if not CAPTURE_HOSTS:
+        return True
+    return any(host == h or host.endswith("." + h) for h in CAPTURE_HOSTS)
+
+
+def decode_form_body(raw):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.hex()
+    parsed = parse_qs(text, keep_blank_values=True)
+    lines = []
+    for key in sorted(parsed.keys()):
+        for val in parsed[key]:
+            lines.append(f"{key} = {val}")
+    return "\n".join(lines)
+
+
+def decode_url_params(method, url):
+    parsed = urlparse(url)
+    lines = [f"{method} {parsed.scheme}://{parsed.netloc}{parsed.path}"]
+    if parsed.query:
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        lines.append("")
+        for key in sorted(params.keys()):
+            for val in params[key]:
+                lines.append(f"  {key} = {val}")
+    return "\n".join(lines)
+
+
+def response(flow):
+    global count
+
+    if not matches_host(flow.request.host):
+        return
+
+    url = flow.request.pretty_url
+    path_no_query = url.split("?")[0]
+
+    if any(path_no_query.lower().endswith(ext) for ext in SKIP_EXTENSIONS):
+        return
+    content_type = flow.response.headers.get("content-type", "") if flow.response else ""
+    if any(ct in content_type for ct in SKIP_CONTENT_TYPES):
+        return
+
+    count += 1
+    prefix = f"{count:03d}"
+
+    # Slug from URL action param or last path segment
+    action = ""
+    if "action=" in url:
+        action = url.split("action=")[1].split("&")[0]
+    else:
+        action = path_no_query.rstrip("/").split("/")[-1] or "root"
+    slug = f"{prefix}_{flow.request.method}_{action}_{flow.response.status_code}"
+
+    # Request URL with decoded params
+    url_text = decode_url_params(flow.request.method, flow.request.pretty_url)
+    with open(os.path.join(DUMP_DIR, f"{slug}_req_url.txt"), "w") as f:
+        f.write(url_text + "\n")
+
+    # Request body (decoded form fields)
+    if flow.request.content:
+        ct = flow.request.headers.get("content-type", "")
+        if "x-www-form-urlencoded" in ct:
+            body_text = decode_form_body(flow.request.content)
+        else:
+            try:
+                body_obj = json.loads(flow.request.content)
+                body_text = json.dumps(body_obj, indent=2, sort_keys=True, ensure_ascii=False)
+            except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                body_text = flow.request.content.decode("utf-8", errors="replace")
+        with open(os.path.join(DUMP_DIR, f"{slug}_req_body.txt"), "w") as f:
+            f.write(body_text + "\n")
+
+    # Request headers (sorted)
+    with open(os.path.join(DUMP_DIR, f"{slug}_req_headers.txt"), "w") as f:
+        for k in sorted(flow.request.headers.keys(), key=str.lower):
+            f.write(f"{k}: {flow.request.headers[k]}\n")
+
+    # Response body (always save HTML)
+    if flow.response and flow.response.content:
+        if "json" in content_type:
+            ext = ".json"
+            try:
+                body_obj = json.loads(flow.response.content)
+                res_body = json.dumps(body_obj, indent=2, sort_keys=True, ensure_ascii=False)
+            except (json.JSONDecodeError, ValueError):
+                res_body = flow.response.content.decode("utf-8", errors="replace")
+        elif "html" in content_type:
+            ext = ".html"
+            res_body = flow.response.content.decode("utf-8", errors="replace")
+        else:
+            ext = ".txt"
+            res_body = flow.response.content.decode("utf-8", errors="replace")
+        with open(os.path.join(DUMP_DIR, f"{slug}_res_body{ext}"), "w") as f:
+            f.write(res_body)
+
+
+def done():
+    print(f"{count} requests dumped -> {DUMP_DIR}/")
+PYTHON
+
+  MITM_DUMP_DIR="$outdir" MITM_CAPTURE_HOSTS="$capture_hosts" \
+    mitmdump -n -q -r "$input" -s "$script" --set flow_detail=0 2>/dev/null
+}
+
+case "${1:-status}" in
+  start)
+    shift || true
+    start_capture "$@"
+    ;;
+  browser)
+    shift
+    open_browser "$@"
+    ;;
+  stop)
+    stop_capture
+    stop_proxy
+    ;;
+  proxy)
+    case "${2:-}" in
+      start) start_proxy ;;
+      stop) stop_proxy ;;
+      *) echo "usage: mitm proxy [start|stop]" >&2; exit 1 ;;
+    esac
+    ;;
+  cert)
+    case "${2:-}" in
+      remove) remove_cert ;;
+      *) echo "usage: mitm cert remove" >&2; exit 1 ;;
+    esac
+    ;;
+  status)
+    show_status
+    ;;
+  convert)
+    convert_flows "${2:-}"
+    ;;
+  dump)
+    shift
+    dump_flows "$@"
+    ;;
+  auth)
+    shift
+    extract_auth "$@"
+    ;;
+  init)
+    shift || true
+    case "${1:-}" in
+      --from-flows) init_from_flows "${2:-}" ;;
+      *) echo "usage: mitm init --from-flows <file>" >&2; exit 1 ;;
+    esac
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac
