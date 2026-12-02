@@ -241,6 +241,11 @@ return {
     event = "VeryLazy",
     opts = {
       n_lines = 500,
+      -- an/in belong to Neovim's treesitter node selection
+      mappings = {
+        around_next = "",
+        inside_next = "",
+      },
       -- Custom text objects:
       -- q - quotes (works with any quote type)
       -- b - brackets (works with any bracket type)

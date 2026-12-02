@@ -51,9 +51,14 @@ return {
     ft = "markdown",
     cmd = { "TableModeToggle", "TableModeEnable" },
     keys = {
-      { "<leader>tm", "<cmd>TableModeToggle<cr>", desc = "Toggle Table Mode" },
+      { "<leader>mt", "<cmd>TableModeToggle<cr>", desc = "Toggle Table Mode" },
     },
     init = function()
+      -- Default <leader>t prefix overwrites <leader>tt (terminal) and <leader>T (tests)
+      vim.g.table_mode_map_prefix = "<leader>m"
+      vim.g.table_mode_toggle_map = "t"
+      vim.g.table_mode_tableize_map = "<leader>mT"
+      vim.g.table_mode_tableize_d_map = "<leader>mD"
       vim.g.table_mode_syntax = 0
       vim.g.table_mode_auto_align = 0
     end,
@@ -108,6 +113,8 @@ return {
     "brianhuster/live-preview.nvim",
     ft = { "markdown", "html", "svg", "asciidoc" },
     cmd = { "LivePreview" },
+    -- Bundled Mermaid is 11.3.0; skip-worktree keeps lazy from blocking updates on the changed file
+    build = "curl -fsSL https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js -o static/mermaid/mermaid.min.js && git update-index --skip-worktree static/mermaid/mermaid.min.js",
     keys = {
       { "<leader>mp", "<cmd>LivePreview start<cr>", desc = "Markdown Preview Start" },
       { "<leader>mc", "<cmd>LivePreview close<cr>", desc = "Markdown Preview Close" },

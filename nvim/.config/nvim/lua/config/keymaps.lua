@@ -66,12 +66,10 @@ map("n", "<C-Right>", "<cmd>vertical resize +2<cr>", { desc = "Increase window w
 -- Buffer navigation
 map("n", "<S-h>", "<cmd>bprevious<cr>", { desc = "Prev buffer" })
 map("n", "<S-l>", "<cmd>bnext<cr>", { desc = "Next buffer" })
-map("n", "[b", "<cmd>bprevious<cr>", { desc = "Prev buffer" })
-map("n", "]b", "<cmd>bnext<cr>", { desc = "Next buffer" })
 map("n", "[k", function() jump_relative_file(-1) end, { desc = "Prev file (same dir)" })
 map("n", "]k", function() jump_relative_file(1) end, { desc = "Next file (same dir)" })
 map("n", "<leader>bb", "<cmd>e #<cr>", { desc = "Switch to other buffer" })
-map("n", "<leader>bd", "<cmd>bdelete<cr>", { desc = "Delete buffer" })
+map("n", "<leader>bd", function() Snacks.bufdelete() end, { desc = "Delete buffer" })
 map("n", "<leader>bo", function()
   local current = vim.api.nvim_get_current_buf()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -94,7 +92,6 @@ map("x", "N", "'nN'[v:searchforward]", { expr = true, desc = "Prev search result
 map("o", "N", "'nN'[v:searchforward]", { expr = true, desc = "Prev search result" })
 
 -- Disable Ex mode
-map("n", "Q", "<Nop>", { desc = "Disable Ex mode" })
 map("n", "gQ", "<Nop>", { desc = "Disable Ex mode" })
 
 -- Add undo break-points
@@ -119,13 +116,9 @@ map("n", "<leader>fn", "<cmd>enew<cr>", { desc = "New file" })
 -- Quickfix/location list
 map("n", "<leader>xl", "<cmd>lopen<cr>", { desc = "Location list" })
 map("n", "<leader>xq", "<cmd>copen<cr>", { desc = "Quickfix list" })
-map("n", "[q", "<cmd>cprev<cr>", { desc = "Previous quickfix" })
-map("n", "]q", "<cmd>cnext<cr>", { desc = "Next quickfix" })
 
 -- Diagnostic navigation
 map("n", "<leader>cd", vim.diagnostic.open_float, { desc = "Line diagnostics" })
-map("n", "]d", function() vim.diagnostic.jump({ count = 1 }) end, { desc = "Next diagnostic" })
-map("n", "[d", function() vim.diagnostic.jump({ count = -1 }) end, { desc = "Prev diagnostic" })
 map("n", "]e", function() vim.diagnostic.jump({ count = 1, severity = vim.diagnostic.severity.ERROR }) end, { desc = "Next error" })
 map("n", "[e", function() vim.diagnostic.jump({ count = -1, severity = vim.diagnostic.severity.ERROR }) end, { desc = "Prev error" })
 
@@ -144,6 +137,8 @@ map("n", "<leader><tab>f", "<cmd>tabfirst<cr>", { desc = "First tab" })
 map("n", "<leader><tab><tab>", "<cmd>tabnew<cr>", { desc = "New tab" })
 map("n", "<leader><tab>]", "<cmd>tabnext<cr>", { desc = "Next tab" })
 map("n", "<leader><tab>[", "<cmd>tabprevious<cr>", { desc = "Previous tab" })
+map("n", "<leader><tab>>", "<cmd>silent! tabmove +1<cr>", { desc = "Move tab right" })
+map("n", "<leader><tab><", "<cmd>silent! tabmove -1<cr>", { desc = "Move tab left" })
 map("n", "<leader><tab>d", "<cmd>tabclose<cr>", { desc = "Close tab" })
 map("n", "<leader><tab>o", "<cmd>tabonly<cr>", { desc = "Close other tabs" })
 

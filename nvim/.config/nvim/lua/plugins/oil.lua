@@ -34,7 +34,7 @@ return {
 			["<C-c>"] = "actions.close",
 			["q"] = "actions.close",
 			["<Esc>"] = "actions.close",
-			["gr"] = "actions.refresh",
+			["<C-l>"] = "actions.refresh",
 			["-"] = "actions.parent",
 			["_"] = "actions.open_cwd",
 			["`"] = "actions.cd",

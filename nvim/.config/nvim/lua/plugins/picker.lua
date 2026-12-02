@@ -38,19 +38,15 @@ return {
     { "<leader>sb", "<cmd>FzfLua lgrep_curbuf<cr>", desc = "Buffer Lines" },
     { "<leader>sc", "<cmd>FzfLua command_history<cr>", desc = "Command History" },
     { "<leader>sC", "<cmd>FzfLua commands<cr>", desc = "Commands" },
-    { "<leader>sd", "<cmd>FzfLua diagnostics_document<cr>", desc = "Document Diagnostics" },
-    { "<leader>sD", "<cmd>FzfLua diagnostics_workspace<cr>", desc = "Workspace Diagnostics" },
     { "<leader>sg", "<cmd>FzfLua live_grep<cr>", desc = "Grep (Root Dir)" },
     { "<leader>sG", function() require("fzf-lua").live_grep({ cwd = vim.uv.cwd() }) end, desc = "Grep (cwd)" },
     { "<leader>sh", "<cmd>FzfLua help_tags<cr>", desc = "Help Pages" },
     { "<leader>sH", "<cmd>FzfLua highlights<cr>", desc = "Highlight Groups" },
     { "<leader>sj", "<cmd>FzfLua jumps<cr>", desc = "Jumplist" },
     { "<leader>sk", "<cmd>FzfLua keymaps<cr>", desc = "Key Maps" },
-    { "<leader>sl", "<cmd>FzfLua loclist<cr>", desc = "Location List" },
     { "<leader>sM", "<cmd>FzfLua man_pages<cr>", desc = "Man Pages" },
     { "<leader>sm", "<cmd>FzfLua marks<cr>", desc = "Marks" },
     { "<leader>sR", "<cmd>FzfLua resume<cr>", desc = "Resume" },
-    { "<leader>sq", "<cmd>FzfLua quickfix<cr>", desc = "Quickfix List" },
     { "<leader>sw", "<cmd>FzfLua grep_cword<cr>", desc = "Word (Root Dir)" },
     { "<leader>sW", function() require("fzf-lua").grep_cword({ cwd = vim.uv.cwd() }) end, desc = "Word (cwd)" },
     { "<leader>sw", "<cmd>FzfLua grep_visual<cr>", mode = "v", desc = "Selection (Root Dir)" },
@@ -61,6 +57,13 @@ return {
     -- UI
     { "<leader>uC", "<cmd>FzfLua colorschemes<cr>", desc = "Colorscheme with Preview" },
   },
+  init = function()
+    -- fzf-lua draws vim.ui.select prompts; it loads on the first one
+    vim.ui.select = function(...)
+      require("fzf-lua").register_ui_select()
+      return vim.ui.select(...)
+    end
+  end,
   opts = {
     previewer = false,
     defaults = {
