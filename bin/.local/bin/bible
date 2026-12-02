@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: bible <https://bible.com/bible/...>
+
+Fetch verse text from a bible.com verse or range URL.
+EOF
+}
+
+if [[ $# -ne 1 ]]; then
+  usage >&2
+  exit 1
+fi
+
+url="$1"
+
+if [[ ! "$url" =~ ^https?://(www\.)?bible\.com/bible/ ]]; then
+  echo "Expected a bible.com/bible/... URL" >&2
+  exit 1
+fi
+
+final_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$url")"
+
+if [[ ! "$final_url" =~ ^https?://www\.bible\.com(/[^/]+)?/bible/([^/?#]+/[^/?#]+)$ ]]; then
+  echo "Could not parse final bible.com URL: $final_url" >&2
+  exit 1
+fi
+
+resource="${BASH_REMATCH[2]}"
+
+html="$(curl -fsSL "$final_url")"
+
+build_match="$(printf '%s' "$html" | rg -o -m1 '"buildId":"[^"]+"' || true)"
+if [[ -z "$build_match" ]]; then
+  echo "Could not find buildId in bible.com HTML" >&2
+  exit 1
+fi
+build_id="${build_match#\"buildId\":\"}"
+build_id="${build_id%\"}"
+
+locale_match="$(printf '%s' "$html" | rg -o -m1 'content-language" content="[^"]+' || true)"
+if [[ -z "$locale_match" ]]; then
+  locale="en"
+else
+  locale="${locale_match##*\"}"
+fi
+
+json=""
+for json_url in \
+  "https://www.bible.com/_next/data/$build_id/$locale/bible/$resource.json" \
+  "https://www.bible.com/_next/data/$build_id/bible/$resource.json"
+do
+  if json="$(curl -fsSL "$json_url" 2>/dev/null)" && printf '%s' "$json" | jq -e '.pageProps.verses | length > 0' >/dev/null 2>&1; then
+    break
+  fi
+  json=""
+done
+
+if [[ -z "$json" ]]; then
+  echo "Could not fetch verse JSON for: $final_url" >&2
+  exit 1
+fi
+
+verse_count="$(printf '%s' "$json" | jq -r '.pageProps.verses | length')"
+title="$(printf '%s' "$json" | jq -r '[.pageProps.referenceTitle.title, .pageProps.version.local_abbreviation] | join(" ")')"
+
+printf '%s\n\n' "$title"
+
+if [[ "$verse_count" == "1" ]]; then
+  printf '%s\n' "$json" | jq -r '.pageProps.verses[0].content'
+else
+  printf '%s\n' "$json" | jq -r '.pageProps.verses[] | .reference.human, .content, ""'
+fi

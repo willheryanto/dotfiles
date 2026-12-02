@@ -1,0 +1,20 @@
+#!/bin/bash
+# Import clipboard image into Photos app for iCloud sync
+
+osascript -e '
+set tempPath to (POSIX path of (path to pictures folder)) & "screenshot_clip.png"
+try
+    set imgData to the clipboard as «class PNGf»
+    set f to open for access tempPath with write permission
+    set eof f to 0
+    write imgData to f
+    close access f
+end try
+set theFile to POSIX file tempPath
+tell application "Photos"
+    activate
+    delay 2
+    import {theFile}
+end tell
+do shell script "rm " & quoted form of tempPath
+' 2>/dev/null

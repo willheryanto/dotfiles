@@ -1,0 +1,19 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+payload="${@: -1}"
+script_dir="${0:A:h}"
+hooks_dir="${script_dir}/codex-notify-hooks.d"
+
+for hook in "$hooks_dir"/*(.N); do
+  [[ -x "$hook" ]] || continue
+
+  # Hook contract:
+  # - exit 0: handled, stop the chain
+  # - non-zero: continue to the next hook
+  if "$hook" "$payload"; then
+    exit 0
+  fi
+done
+
+exit 0

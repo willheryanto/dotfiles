@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex"
+STATE_FILE="${STATE_DIR}/notify.state"
+
+# Get the name of the frontmost application
+get_front_app() {
+    osascript -e 'tell application "System Events"' \
+              -e 'set frontApp to name of first application process whose frontmost is true' \
+              -e 'end tell'
+}
+
+# Show usage
+usage() {
+    echo "Usage: $(basename "$0") [OPTIONS] [MESSAGE]"
+    echo ""
+    echo "Display a notification using the frontmost application name as title"
+    echo ""
+    echo "Options:"
+    echo "  -t, --title TITLE    Use custom title instead of frontmost app name"
+    echo "  -s, --subtitle TEXT  Set notification subtitle"
+    echo "  -h, --help          Show this help message"
+    echo ""
+    echo "Examples:"
+    echo "  $(basename "$0") 'Task completed'"
+    echo "  $(basename "$0") -t 'Custom Title' 'Hello World'"
+    echo "  $(basename "$0") -s 'Status Update' 'Build successful'"
+}
+
+# Default values
+CUSTOM_TITLE=""
+SUBTITLE=""
+MESSAGE=""
+
+if [[ -f "$STATE_FILE" ]] && [[ "$(cat "$STATE_FILE" 2>/dev/null)" == "off" ]]; then
+    exit 0
+fi
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -t|--title)
+            CUSTOM_TITLE="$2"
+            shift 2
+            ;;
+        -s|--subtitle)
+            SUBTITLE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+        *)
+            # Remaining arguments are the message
+            MESSAGE="$*"
+            break
+            ;;
+    esac
+done
+
+# Get title (custom or frontmost app)
+if [[ -n "$CUSTOM_TITLE" ]]; then
+    TITLE="$CUSTOM_TITLE"
+else
+    TITLE=$(get_front_app)
+fi
+
+# Build and execute the notification
+if [[ -n "$SUBTITLE" ]]; then
+    osascript -e "display notification \"$MESSAGE\" with title \"$TITLE\" subtitle \"$SUBTITLE\" sound name \"Glass\""
+else
+    osascript -e "display notification \"$MESSAGE\" with title \"$TITLE\" sound name \"Glass\""
+fi
