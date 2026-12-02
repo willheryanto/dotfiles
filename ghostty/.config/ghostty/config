@@ -4,7 +4,7 @@ font-style-italic = Regular Italic
 font-style-bold = Bold
 font-style-bold-italic = Bold Italic
 
-font-size = 12
+font-size = 9
 
 font-feature = calt
 font-feature = zero
@@ -23,17 +23,11 @@ bold-is-bright = true
 macos-option-as-alt = true
 clipboard-paste-bracketed-safe = true
 
-# Local split navigation bindings.
-# Ctrl-a becomes a one-shot prefix for pane movement and zoom.
-keybind = ctrl+a=activate_key_table_once:tmux
-keybind = tmux/h=goto_split:left
-keybind = tmux/j=goto_split:down
-keybind = tmux/k=goto_split:up
-keybind = tmux/l=goto_split:right
-keybind = tmux/escape=ignore
-keybind = tmux/a=ignore
-keybind = tmux/z=toggle_split_zoom
-
 # Fix Alt+Arrow for Codex TUI agent switching (Ghostty converts to word-motion by default)
 keybind = alt+left=text:\x1b[1;3D
 keybind = alt+right=text:\x1b[1;3C
+
+# cmd+shift+x is cmux-hints (skhd); cmd+shift+j was, and Ghostty would paste a screen file on it
+keybind = super+shift+j=ignore
+keybind = super+shift+x=ignore
+keybind = super+alt+ctrl+shift+f15=write_screen_file:copy,vt
