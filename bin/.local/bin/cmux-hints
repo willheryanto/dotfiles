@@ -155,8 +155,13 @@ def save_state(f, state):
     f.flush()
 
 
+def focused_surface():
+    # Bare `identify` can keep reporting the old window after a window switch; `current-window` follows the key window.
+    return json.loads(cmux("identify", "--window", cmux("current-window").strip()))["focused"]
+
+
 def focused_target():
-    focused = json.loads(cmux("identify"))["focused"]
+    focused = focused_surface()
     if focused.get("surface_type") != "terminal":
         return None
     ws, surface = focused["workspace_ref"], focused["surface_ref"]
@@ -285,7 +290,7 @@ def watchdog(token):
             state = load_state(f)
         if not state or state["token"] != token:
             return
-        if json.loads(cmux("identify"))["focused"].get("surface_ref") != state["surface"]:
+        if focused_surface().get("surface_ref") != state["surface"]:
             break
     exit_mode()
 
