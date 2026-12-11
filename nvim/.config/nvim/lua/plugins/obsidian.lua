@@ -1,4 +1,11 @@
-local vault_root = vim.fs.normalize(vim.fn.expand("~/vaults/main"))
+-- The vault lives at ~/vaults/main on the MacBook Air and ~/Documents/vaults/main on the MacBook Pro.
+local vault_root = vim.iter({ "~/vaults/main", "~/Documents/vaults/main" })
+  :map(function(path)
+    return vim.fs.normalize(vim.fn.expand(path))
+  end)
+  :find(function(path)
+    return vim.uv.fs_stat(path) ~= nil
+  end)
 
 local function normalize_tag(tag)
   if type(tag) ~= "string" then
@@ -139,8 +146,10 @@ end
 return {
   "obsidian-nvim/obsidian.nvim",
   version = "*",
+  -- obsidian.nvim picks its picker at setup by looking for fzf-lua on the runtimepath.
+  dependencies = { "ibhagwan/fzf-lua" },
   cond = function()
-    return vim.uv.fs_stat(vault_root) ~= nil
+    return vault_root ~= nil
   end,
   ft = "markdown",
   cmd = { "Obsidian", "ObsidianAddTag" },
@@ -163,14 +172,14 @@ return {
     workspaces = {
       {
         name = "main",
-        path = "~/vaults/main",
+        path = vault_root,
       },
     },
     daily_notes = {
       enabled = true,
       folder = "Journal",
       date_format = "YYYY-MM-DD",
-      default_tags = { "daily-notes" },
+      default_tags = {},
       workdays_only = true,
     },
     templates = {
