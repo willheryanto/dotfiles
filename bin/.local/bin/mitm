@@ -6,9 +6,11 @@ PROXY_HOST="127.0.0.1"
 PROXY_PORT="8080"
 NETWORK_SERVICE="Wi-Fi"
 CERT_PATH="$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 DEFAULT_IGNORE_HOSTS="amazonaws\.com|anthropic\.com|claude\.ai|claude\.com|kiro\.dev|icloud\.com|apple\.com|mzstatic\.com|cdn-apple\.com|datadoghq\.com|obsidian\.md"
 MITM_PID_FILE="/tmp/mitm_capture.pid"
 MITM_STARTUP_LOG="/tmp/mitm_capture.log"
+MITM_WEB_PASSWORD_FILE="/tmp/mitm_web_password"
 CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CHROME_PROFILE="$HOME/.config/mitm/chrome-profile"
 
@@ -18,16 +20,18 @@ Usage: mitm <command> [options]
 
 Commands:
   start [file]       Start mitmdump (saves to ./flows by default); no system proxy
-  start --web [file] Start mitmweb (web UI at :8081)
+  start --web [file] Start mitmweb (web UI at :8081, link with token printed)
   start --tokens-only  Do not save flows (a login body holds the password)
+  start --lan        Listen on all interfaces so a phone on the same Wi-Fi can
+                     use this Mac as its proxy (prints the phone setup steps)
   browser [url]      Open mitm's own Chrome profile (~/.config/mitm/chrome-profile)
                      through the capture; quit it (Cmd-Q) when done
   stop               Disable proxy + stop capture
   status             Show proxy + capture state
 
-  proxy start        Trust CA cert + enable system proxy
+  proxy start        Trust CA cert (login keychain, no sudo) + enable system proxy
   proxy stop         Disable system proxy
-  cert remove        Remove CA cert from System keychain
+  cert remove        Remove CA cert from login keychain
 
   convert <file>     Convert .flow file to filtered JSONL
   dump <file> [dir]  Export flows as individual diff-friendly files
@@ -109,13 +113,14 @@ trust_cert() {
     exit 1
   fi
 
-  if security find-certificate -c mitmproxy /Library/Keychains/System.keychain &>/dev/null; then
+  if security find-certificate -c mitmproxy /Library/Keychains/System.keychain &>/dev/null ||
+    security find-certificate -c mitmproxy "$LOGIN_KEYCHAIN" &>/dev/null; then
     return 0
   fi
 
-  echo "trusting mitmproxy CA cert (requires sudo)..."
-  sudo security add-trusted-cert -d -r trustRoot \
-    -k /Library/Keychains/System.keychain "$CERT_PATH"
+  # User-level trust in the login keychain: no sudo or admin rights needed.
+  echo "trusting mitmproxy CA cert for this user (macOS asks for your login password)..."
+  security add-trusted-cert -r trustRoot -k "$LOGIN_KEYCHAIN" "$CERT_PATH"
 }
 
 proxy_enabled() {
@@ -159,7 +164,18 @@ capture_type_for_pid() {
 }
 
 cleanup_capture_files() {
-  rm -f "$MITM_PID_FILE" "$MITM_STARTUP_LOG"
+  rm -f "$MITM_PID_FILE" "$MITM_STARTUP_LOG" "$MITM_WEB_PASSWORD_FILE"
+}
+
+capture_is_lan() {
+  [[ "$(ps -p "$(capture_pid)" -o command= 2>/dev/null)" == *"--listen-host 0.0.0.0"* ]]
+}
+
+# The IP a phone on the same Wi-Fi uses to reach this Mac (empty if Wi-Fi is off).
+wifi_ip() {
+  local device
+  device=$(networksetup -listallhardwareports | awk -v port="$NETWORK_SERVICE" '$0 == "Hardware Port: " port {getline; print $2}')
+  [[ -n "$device" ]] && ipconfig getifaddr "$device" 2>/dev/null || true
 }
 
 capture_type() {
@@ -181,6 +197,14 @@ show_status() {
   type=$(capture_type)
   if [[ "$type" != "none" ]]; then
     echo "capture: $type (pid $(capture_pid))"
+    if capture_is_lan; then
+      local ip
+      ip=$(wifi_ip)
+      echo "lan: open to the Wi-Fi at ${ip:-<no Wi-Fi IP found>}:$PROXY_PORT"
+    fi
+    if [[ -f "$MITM_WEB_PASSWORD_FILE" ]]; then
+      echo "web UI: http://127.0.0.1:8081/?token=$(<"$MITM_WEB_PASSWORD_FILE")"
+    fi
   else
     echo "capture: stopped"
   fi
@@ -194,7 +218,11 @@ start_proxy() {
     return 0
   fi
 
-  networksetup -setwebproxy "$NETWORK_SERVICE" "$PROXY_HOST" "$PROXY_PORT"
+  if ! networksetup -setwebproxy "$NETWORK_SERVICE" "$PROXY_HOST" "$PROXY_PORT"; then
+    echo "error: changing the system proxy needs an admin account; without one use" >&2
+    echo "'mitm browser' (this Mac) or 'mitm start --lan' (a phone) instead" >&2
+    return 1
+  fi
   networksetup -setsecurewebproxy "$NETWORK_SERVICE" "$PROXY_HOST" "$PROXY_PORT"
   echo "proxy enabled ($PROXY_HOST:$PROXY_PORT)"
 }
@@ -211,31 +239,43 @@ stop_proxy() {
 }
 
 remove_cert() {
-  if ! security find-certificate -c mitmproxy /Library/Keychains/System.keychain &>/dev/null; then
-    echo "mitmproxy cert not found in System keychain"
-    return 0
+  if security find-certificate -c mitmproxy "$LOGIN_KEYCHAIN" &>/dev/null; then
+    security delete-certificate -t -c mitmproxy "$LOGIN_KEYCHAIN"
+    echo "cert removed from login keychain"
+  else
+    echo "mitmproxy cert not found in login keychain"
   fi
 
-  echo "removing mitmproxy CA cert (requires sudo)..."
-  sudo security delete-certificate -c mitmproxy /Library/Keychains/System.keychain
-  echo "cert removed"
+  if security find-certificate -c mitmproxy /Library/Keychains/System.keychain &>/dev/null; then
+    echo "mitmproxy cert is also in the System keychain; removing it needs an admin:"
+    echo "  sudo security delete-certificate -c mitmproxy /Library/Keychains/System.keychain"
+  fi
 }
 
 start_capture() {
   local use_web=false
   local save_file="flows"
   local tokens_only=false
+  local listen_host="$PROXY_HOST"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --web) use_web=true; shift ;;
       --tokens-only) tokens_only=true; shift ;;
+      --lan) listen_host="0.0.0.0"; shift ;;
       *) save_file="$1"; shift ;;
     esac
   done
 
   if capture_running; then
     echo "$(capture_type) already running (pid $(capture_pid))"
+    if [[ "$listen_host" == "0.0.0.0" ]] && ! capture_is_lan; then
+      echo "error: it listens on $PROXY_HOST only; run 'mitm stop' first to restart with --lan" >&2
+      return 1
+    fi
+    if [[ "$listen_host" != "0.0.0.0" ]] && capture_is_lan; then
+      echo "note: it is open to the Wi-Fi (--lan); run 'mitm stop' first for a local-only capture"
+    fi
     return 0
   fi
 
@@ -252,6 +292,9 @@ start_capture() {
 
   local filter_args=()
   if [[ -n "$allow_hosts" ]]; then
+    # mitm.it serves the CA cert to phones; left out of an allow list, its https
+    # link passes through to the real mitm.it (a GitHub Pages 404).
+    allow_hosts+='|mitm\.it'
     filter_args+=(--allow-hosts "$allow_hosts")
     echo "allow: $allow_hosts"
   fi
@@ -273,16 +316,25 @@ start_capture() {
     save_args=()
   fi
 
+  # mitmweb's stdout is block-buffered when redirected, so its generated UI token
+  # never reaches the log: set our own password and print the link instead.
+  local web_args=()
+  local web_password=""
   local capture_name
   local capture_command=()
   if [[ "$use_web" == true ]]; then
     capture_name="mitmweb"
+    web_password=$(openssl rand -hex 12)
+    web_args=(--set web_open_browser=false --set "web_password=$web_password")
   else
     capture_name="mitmdump"
   fi
-  capture_command=("$capture_name" --listen-host "$PROXY_HOST" --listen-port "$PROXY_PORT" "${save_args[@]}" "${filter_args[@]}" "${addon_args[@]}")
+  capture_command=("$capture_name" --listen-host "$listen_host" --listen-port "$PROXY_PORT" "${save_args[@]}" "${filter_args[@]}" "${addon_args[@]}" "${web_args[@]}")
 
   umask 077
+  if [[ -n "$web_password" ]]; then
+    printf '%s\n' "$web_password" > "$MITM_WEB_PASSWORD_FILE"
+  fi
   : > "$MITM_STARTUP_LOG"
   nohup "${capture_command[@]}" >"$MITM_STARTUP_LOG" 2>&1 &
   local started_pid=$!
@@ -293,7 +345,7 @@ start_capture() {
   local attempt
   for ((attempt = 0; attempt < 30; attempt++)); do
     if ! kill -0 "$started_pid" 2>/dev/null; then
-      echo "error: $capture_name exited before $PROXY_HOST:$PROXY_PORT was ready" >&2
+      echo "error: $capture_name exited before $listen_host:$PROXY_PORT was ready" >&2
       tail -n 20 "$MITM_STARTUP_LOG" >&2 || true
       cleanup_capture_files
       return 1
@@ -310,7 +362,7 @@ start_capture() {
 
   if [[ "$ready" != true ]]; then
     kill "$started_pid" 2>/dev/null || true
-    echo "error: $capture_name did not listen on $PROXY_HOST:$PROXY_PORT within 3 seconds" >&2
+    echo "error: $capture_name did not listen on $listen_host:$PROXY_PORT within 3 seconds" >&2
     tail -n 20 "$MITM_STARTUP_LOG" >&2 || true
     cleanup_capture_files
     return 1
@@ -318,7 +370,7 @@ start_capture() {
 
   if [[ "$use_web" == true ]]; then
     echo "mitmweb started (pid $started_pid)"
-    echo "web UI: http://localhost:8081"
+    echo "web UI: http://127.0.0.1:8081/?token=$web_password"
   else
     echo "mitmdump started (pid $started_pid)"
   fi
@@ -327,6 +379,21 @@ start_capture() {
     echo "not saving flows (--tokens-only)"
   else
     echo "saving to: $save_file"
+  fi
+
+  if [[ "$listen_host" == "0.0.0.0" ]]; then
+    local ip
+    ip=$(wifi_ip)
+    ip=${ip:-"<no Wi-Fi IP found, is Wi-Fi on?>"}
+    cat <<EOF
+
+phone (same Wi-Fi, phone VPNs such as Tailscale off):
+  1. Wi-Fi > (i) > Configure Proxy > Manual: server $ip, port $PROXY_PORT
+  2. First time only: Safari > http://mitm.it > get the iOS cert, then
+     Settings > General > VPN & Device Management > install the profile
+  3. Settings > General > About > Certificate Trust Settings > mitmproxy on
+  When done: mitm stop, set the phone proxy Off (no internet otherwise), trust off
+EOF
   fi
 }
 
