@@ -3,59 +3,2087 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: octo <github-url>" >&2
+  cat >&2 <<'EOF'
+Usage: octo <github-url>            open one issue, PR or discussion
+       octo <pr-url> <pr-url>...    add PRs to the review todo, then pick a section
+       <text> | octo                same, with the PR URLs found in the text
+       octo                         pick a section, then its PRs to review (in a section's Rex session: its PRs)
+       octo add [<pr-url>...]       add only (no URLs: read them from stdin)
+       octo open <section>          pick PRs of a section to review
+       octo ls [<section>]          progress of every section, or of one
+       octo urls <section>          the PR links of a section, one per line
+       octo restack [<section>]     rebuild the PR stacks of a section, or of every one
+       octo done <ref>...           mark PRs done
+       octo undo <ref>...           mark PRs to review again
+       octo edit                    edit the todo file
+       octo kill [<section>]        end a section's Rex session (its picker, Claude and PR tabs), or every one
+       octo claude <section>        go to the Claude Code of an open section, starting it when it has none
+       octo news <section>          what is new on the section's PRs since their reviews loaded
+       octo refresh <ref>...        load the review of PRs again (a fresh nvim, as ctrl-r in the PR picker)
+       octo rename <section> <name> rename a section
+Options: -n <name>  section for added PRs;  -h, --help  this help
+Refs: a PR URL, owner/repo#n, repo#n, ds#n (repo initials), #n or n
+Rex: each section is reviewed in a session of its own, octo-<its first word>: the PR picker in the picker tab,
+     with the section's Claude Code on its right (it goes through the PRs and their comments with the octo
+     skill), and each PR in a tab of its own. Opening a section whose picker is open starts a fresh one in its
+     place; octo typed in a shell of that session opens it there, in that very pane when no picker is open
+Sections: enter open, ctrl-d done (mark its PRs done, end its Rex session, hide it), ctrl-a show / hide done,
+          ctrl-r rename, ctrl-y copy its PR links (one per line), ctrl-x end the section's Rex session, esc leave
+Picker: enter review, ctrl-d done/undo, ctrl-o browser, ctrl-r refresh (read the PR from GitHub again and
+        start a fresh nvim on it), ctrl-a refresh the whole set, ctrl-g Claude (with one open it asks which:
+        enter the main one, or a name for another Claude, below the others), ctrl-x close the PR tabs and leave,
+        esc leave (the picker pane stays: enter in it opens the picker again, q leaves a shell in it; the tabs
+        keep running)
+        ● new on a row: comments, reviews or commits came after its review loaded (GitHub is asked every 3
+        minutes; the preview says what, and its tab gets a ● too). ctrl-r loads them. A PR merged or closed
+        meanwhile is marked – and its tab closes
+In a review: ]r / [r next / previous PR, <localleader>vx mark done; the picker is the picker tab of the session
+EOF
 }
 
 octo_error() {
   echo "Octo supports GitHub issue, pull request, and discussion URLs only." >&2
 }
 
-if [[ $# -ne 1 ]]; then
-  usage
-  exit 1
-fi
+open_single() {
+  url=$1
 
-url=$1
+  case "$url" in
+    https://github.com/*)
+      path=${url#https://github.com/}
+      ;;
+    http://github.com/*)
+      path=${url#http://github.com/}
+      ;;
+    *)
+      octo_error
+      exit 1
+      ;;
+  esac
 
-case "$url" in
-  https://github.com/*)
-    path=${url#https://github.com/}
-    ;;
-  http://github.com/*)
-    path=${url#http://github.com/}
-    ;;
-  *)
+  path=${path%%#*}
+  path=${path%%\?*}
+
+  IFS=/ read -r owner repo kind number _rest <<< "$path"
+
+  if [[ -z "${owner:-}" || -z "${repo:-}" || -z "${kind:-}" || -z "${number:-}" ]]; then
     octo_error
     exit 1
-    ;;
-esac
+  fi
 
-path=${path%%#*}
-path=${path%%\?*}
+  case "$kind" in
+    issues)
+      normalized_kind="issues"
+      ;;
+    pull|pulls)
+      normalized_kind="pull"
+      ;;
+    discussions)
+      normalized_kind="discussions"
+      ;;
+    *)
+      octo_error
+      exit 1
+      ;;
+  esac
 
-IFS=/ read -r owner repo kind number _rest <<< "$path"
+  normalized_url="https://github.com/$owner/$repo/$normalized_kind/$number"
 
-if [[ -z "${owner:-}" || -z "${repo:-}" || -z "${kind:-}" || -z "${number:-}" ]]; then
-  octo_error
-  exit 1
+  exec nvim -n -c "Octo $normalized_url"
+}
+
+gh_re='^https?://github\.com/'
+
+if [[ $# -eq 1 && $1 =~ $gh_re ]]; then
+  open_single "$1"
 fi
 
-case "$kind" in
-  issues)
-    normalized_kind="issues"
+warn() {
+  echo "octo: $*" >&2
+}
+
+die() {
+  warn "$@"
+  exit 1
+}
+
+todo=${OCTO_TODO:-}
+if [[ -z $todo ]]; then
+  todo=${XDG_STATE_HOME:-$HOME/.local/state}/octo/review.md
+fi
+
+# This script, for the pickers' preview commands
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+
+# One gh pr view per PR when opening a section: state refresh and picker preview
+preview_fields=state,isDraft,title,url,additions,deletions,changedFiles,baseRefName,headRefName,reviewDecision,statusCheckRollup,author,updatedAt
+
+# The 16 terminal colours, so the pickers follow the terminal theme
+c_green=$'\033[32m' c_yellow=$'\033[33m' c_cyan=$'\033[36m' c_dim=$'\033[2m' c_dim_green=$'\033[2;32m' c_reset=$'\033[0m'
+fzf_style=(--ansi --layout=reverse --info=inline-right --highlight-line --pointer='▌' --border=rounded
+  --border-label-pos=3 --no-sort --prompt='❯ ' --with-shell='bash -c'
+  --color='border:bright-black,label:bold,header:yellow,footer:bright-black,pointer:green,prompt:cyan')
+
+# One line per item: depth (2 leading spaces per level), section heading, state, url, title, separated by \037
+parse_items() {
+  [[ -f $todo ]] || return 0
+  awk 'BEGIN { OFS = "\037" }
+    /^## / { sec = substr($0, 4); next }
+    {
+      match($0, /^ */)
+      ind = RLENGTH
+      line = substr($0, ind + 1)
+    }
+    substr(line, 1, 3) == "- [" && substr(line, 5, 2) == "] " && index(" x-", substr(line, 4, 1)) {
+      rest = substr(line, 7)
+      sp = index(rest, " ")
+      url = sp ? substr(rest, 1, sp - 1) : rest
+      if (url ~ /^https:\/\/github\.com\/[^\/]+\/[^\/]+\/pull\/[0-9]+$/)
+        print int(ind / 2), sec, substr(line, 4, 1), url, (sp ? substr(rest, sp + 1) : "")
+    }' "$todo"
+}
+
+headings() {
+  [[ -f $todo ]] || return 0
+  awk '/^## / { print substr($0, 4) }' "$todo"
+}
+
+# The first heading whose first word equals the first word of $1, case-insensitive
+heading_by_word() {
+  [[ -f $todo ]] || return 0
+  W=${1%% *} awk '/^## / {
+    h = substr($0, 4)
+    split(h, w, " ")
+    if (tolower(w[1]) == tolower(ENVIRON["W"])) { print h; exit }
+  }' "$todo"
+}
+
+# The heading that is $1, else the one whose first word is $1, else the one that starts with $1, case-insensitive
+find_section() {
+  local m=""
+  if [[ -f $todo ]]; then
+    m=$(Q=$1 awk '/^## / {
+        h = substr($0, 4)
+        q = tolower(ENVIRON["Q"])
+        split(h, w, " ")
+        if (tolower(h) == q) whole = h
+        if (tolower(w[1]) == q) exact[++ne] = h
+        if (index(tolower(h), q) == 1) prefix[++np] = h
+      }
+      END {
+        if (whole != "") print whole
+        else if (ne == 1) print exact[1]
+        else for (i = 1; i <= np; i++) print prefix[i]
+      }' "$todo")
+  fi
+  if [[ -n $m && $m != *$'\n'* ]]; then
+    echo "$m"
+    return
+  fi
+  if [[ -n $m ]]; then
+    warn "several sections match '$1'. Sections:"
+  else
+    warn "no section matches '$1'. Sections:"
+  fi
+  headings | sed 's/^/  /' >&2
+  exit 1
+}
+
+alias_of() {
+  local rest=${1#https://github.com/} repo part initials=""
+  repo=${rest#*/}
+  repo=${repo%%/*}
+  local IFS=-
+  for part in $repo; do
+    initials=$initials${part:0:1}
+  done
+  echo "$(tr '[:upper:]' '[:lower:]' <<< "$initials")#${1##*/}"
+}
+
+aliases_of() {
+  local url out=""
+  for url in "$@"; do
+    out="$out $(alias_of "$url")"
+  done
+  echo "${out# }"
+}
+
+# The id of the Rex session the PR picker runs in: the review tabs of its section start there (set by __open)
+rex_session=""
+
+# The session of PR url $1, octo-<owner>-<repo>-<number>: the label of the block of its review tab
+session_of() {
+  local base=${1#https://github.com/}
+  base=${base%%/pull/*}
+  echo "octo-${base/\//-}-${1##*/}"
+}
+
+# The label of the Rex session of section $1: octo-<its first word>, or octo-<the whole heading> when another
+# section starts with the same word
+rex_label() {
+  local key n
+  key=$(tr '[:upper:]' '[:lower:]' <<< "${1%% *}")
+  n=$(headings | K=$key awk '{ if (tolower($1) == ENVIRON["K"]) n++ } END { print n + 0 }')
+  if ((n > 1)); then
+    key=$(tr '[:upper:] ' '[:lower:]-' <<< "$1")
+  fi
+  echo "octo-$key"
+}
+
+# The ids of the Rex sessions of the sections, one per line: the sessions labelled octo-...
+rex_sessions() {
+  { rex ls --json 2>/dev/null || true; } |
+    jq -r '.sessions[] | select(.label // "" | startswith("octo-")) | .session_id'
+}
+
+# The review tabs of those sessions, one per line: session, window id, "ready" once its nvim labelled the block so
+# (see ready_lua), the id of its Rex session, and the time that nvim started (epoch)
+rex_tabs() {
+  local sid
+  for sid in $(rex_sessions); do
+    { rex window ls -s "$sid" --json 2>/dev/null || true; } | jq -r '.session_id as $s | .windows[]
+      | .window_id as $w | .layers[].blocks[] | .label // "" | select(startswith("octo-")) | split(" ")
+      | [.[0], $w, .[1] // "", $s, .[2] // ""] | @tsv'
+  done
+}
+
+rex_live() {
+  rex_tabs | cut -f1
+}
+
+# The review tab of session $1: the id of its Rex session and its window id, nothing when it has none
+tab_of() {
+  rex_tabs | awk -F'\t' -v s="$1" '$1 == s { print $4, $2; exit }'
+}
+
+# End session $1: close its review tab and the nvim in it
+kill_session() {
+  local sid w
+  read -r sid w <<< "$(tab_of "$1")"
+  [[ -n $w ]] && rex window close -s "$sid" "$w" > /dev/null 2>&1
+}
+
+# The id of the Rex session of section $1, nothing when it has none
+section_session() {
+  { rex ls --json 2>/dev/null || true; } |
+    jq -r --arg l "$(rex_label "$1")" 'first(.sessions[] | select(.label == $l) | .session_id) // empty'
+}
+
+# End the Rex session of section $1: its picker, its Claude and its review tabs. Prints its label when it had one.
+end_section() {
+  local sid
+  sid=$(section_session "$1")
+  [[ -n $sid ]] || return 0
+  rex kill "$sid" > /dev/null 2>&1 || true
+  rex_label "$1"
+}
+
+# Whether the program octo started in pane $2 of Rex session $1 is gone, its label kept: Rex brings every pane back
+# at a new shell after a restart of its server, and Claude Code leaves its pane at a shell when it quits. octo starts
+# nvim (a review) or bash (the picker, Claude's wrapper), so the pane's own program is another one, and a shell is in
+# front: something the user runs in that shell (claude again, an editor, a picker started there) keeps the pane. bash
+# in front is octo, so it doesn't count as a shell. In the pane octo runs in, that shell has octo in front; something
+# else in front (claude or nvim running octo) keeps it. Not when Rex can't tell.
+pane_ended() {
+  local procs
+  procs=$(rex "do" com.superlogical.terminal.process -s "$1" -b "$2" --json 2>/dev/null |
+    jq -r '"\(.child.name // "")\t\(.foreground.name // "")"') || return 1
+  case ${procs%%$'\t'*} in
+    nvim | bash) return 1 ;;
+  esac
+  if [[ $2 == "${REX_BLOCK:-}" ]]; then
+    [[ ${procs#*$'\t'} != bash ]] || return 0
+    return 1
+  fi
+  case ${procs#*$'\t'} in
+    fish | zsh | sh | dash | ksh | tcsh | csh) return 0 ;;
+  esac
+  return 1
+}
+
+# Take pane $2 of Rex session $1 from octo: close it, or label it a shell when octo runs in it (closing it would end
+# octo)
+drop_pane() {
+  if [[ $2 == "${REX_BLOCK:-}" ]]; then
+    rex block rename -s "$1" "$2" shell > /dev/null 2>&1 || true
+  else
+    rex block close -s "$1" "$2" > /dev/null 2>&1 || true
+  fi
+}
+
+# Close what Rex restored without its program in section session $1 (see pane_ended): a review tab whose nvim is gone,
+# which the picker starts again, and a picker pane whose picker is gone, which enter_section starts again. A review
+# pane octo runs in becomes a shell instead (see drop_pane), and in the tab octo runs in only the review pane closes;
+# a picker pane octo runs in is enter_section's to use.
+close_ended() {
+  local w b l view mine
+  view=$(rex window ls -s "$1" --json 2>/dev/null || true)
+  mine=$(jq -r --arg b "${REX_BLOCK:-}" 'first(.windows[]? | select(any(.layers[].blocks[]; .block_id == $b))
+    | .window_id) // empty' <<< "$view")
+  while read -r w b l; do
+    case $l in
+      octo-*)
+        if pane_ended "$1" "$b"; then
+          if [[ $b == "${REX_BLOCK:-}" ]]; then
+            drop_pane "$1" "$b"
+          elif [[ $w == "$mine" ]]; then
+            rex block close -s "$1" "$b" > /dev/null 2>&1 || true
+          else
+            rex window close -s "$1" "$w" > /dev/null 2>&1 || true
+          fi
+        fi
+        ;;
+      picker)
+        if [[ $b != "${REX_BLOCK:-}" ]] && pane_ended "$1" "$b"; then
+          rex block close -s "$1" "$b" > /dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+  done <<< "$(jq -r '.windows[]? | .window_id as $w | .layers[].blocks[] | "\($w) \(.block_id) \(.label // "")"' \
+    <<< "$view")"
+}
+
+# Show Rex session $1, and its window $2 when given, in the Rex app the user is at: the app that owns this pane
+# (the one that showed it last), else a phone app (it is connected only around the time it is on screen), else the
+# Mac app. Only one app is asked: two apps on the same tab fight over its size. An app that went away or has its
+# Remote Control setting off fails: the next one is asked, and the message is shown when none took it. rex focus is
+# not enough to show a tab: it moves the focus on the server and the app stays on the tab it shows.
+show_session() {
+  local owner="" c err=""
+  if [[ -n ${REX_BLOCK:-} ]]; then
+    owner=$(rex block ls -s "$REX_BLOCK" --json 2>/dev/null |
+      jq -r --arg b "$REX_BLOCK" '.blocks[] | select(.block_id == $b) | .owner // empty' || true)
+  fi
+  for c in $({ rex client ls --json 2>/dev/null || true; } | jq -r --arg o "$owner" '[.clients[]
+    | select(.info.kind == "app" and .connection_state == "connected")]
+    | sort_by(.client_id != $o, .info.platform == "macos") | .[].client_id'); do
+    if err=$(rex -C "$c" "do" session.select "session_id=$1" ${2:+"window_id=$2"} 2>&1 > /dev/null); then
+      return 0
+    fi
+  done
+  [[ -z $err ]] || warn "$err"
+  return 1
+}
+
+# Review section $1 in its Rex session, and show it in the Rex app. What Rex restored without its program is closed
+# first (see close_ended). The PR picker's pane is the one labelled picker (see __open):
+# - a picker the section has is replaced by a new one in its place, which reads the section from GitHub again and
+#   starts the review tabs of PRs added since
+# - else, typed in a shell of the section's session (a terminal there that is not Claude, in a tab with no review),
+#   the picker runs in that pane, when it is in the picker tab or the session has none (its tab becomes the picker
+#   tab, first)
+# - else it starts in the picker tab, on the left when the tab has other panes (the user closed the picker, and the
+#   section's Claudes stayed), or in a new picker tab, first, or in a new session
+enter_section() {
+  local label sid wid="" anchor="" view out picker="" here="" here_w="" prev b
+  load_rows "$1"
+  if [[ ${#row_url[@]} -eq 0 ]]; then
+    echo "${1%% *}: nothing to review"
+    return 0
+  fi
+  label=$(rex_label "$1")
+  sid=$(section_session "$1")
+  if [[ -n $sid ]]; then
+    close_ended "$sid"
+    view=$(rex window ls -s "$sid" --json 2>/dev/null || true)
+    if [[ -t 0 && -t 1 && -n ${REX_BLOCK:-} ]]; then
+      read -r here here_w <<< "$(jq -r --arg b "$REX_BLOCK" 'first(.windows[]
+        | select(all(.layers[].blocks[]; (.label // "") | startswith("octo-") | not)) | .window_id as $w
+        | .layers[].blocks[] | select(.block_id == $b and ((.label // "") | test("^claude(-|$)") | not))
+        | "\(.block_id) \($w)") // empty' \
+        <<< "$view")"
+    fi
+    wid=$(jq -r 'first(.windows[] | select(.label == "picker") | .window_id) // empty' <<< "$view")
+    picker=$(jq -r --arg h "$here" 'first(.windows[] | select(.label == "picker") | .layers[].blocks[]
+      | select(.label == "picker" and .block_id != $h) | .block_id) // empty' <<< "$view")
+    anchor=$(jq -r 'first(.windows[] | select(.label == "picker")
+      | select(all(.layers[].blocks[]; .label != "picker")) | .layers[0].blocks[0].block_id) // empty' <<< "$view")
+  fi
+  if [[ -n $picker ]]; then
+    # the new picker splits off the old one, which then closes: the new one has its place
+    rex split -s "$sid" -b "$picker" --split=left --env OCTO_TODO -- "$self" __open "$1" > /dev/null
+    rex block close -s "$sid" "$picker" > /dev/null 2>&1 || true
+  elif [[ -n $here && (-z $wid || $here_w == "$wid") ]]; then
+    if [[ -z $wid ]]; then
+      rex window rename -s "$sid" "$here_w" picker > /dev/null || true
+      rex window move -s "$sid" "$here_w" --index 1 > /dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+    # the picker's q goes back to the shell octo was typed in (see __open)
+    OCTO_IN_SHELL=1 exec "$self" __open "$1"
+  elif [[ -z $wid || -n $anchor ]]; then
+    if [[ -z $sid ]]; then
+      out=$(rex new "$label" --window picker --json --env OCTO_TODO -- "$self" __open "$1")
+      sid=$(jq -r '.session_id' <<< "$out")
+      wid=$(jq -r '.initial_windows[0].window_id' <<< "$out")
+    elif [[ -z $wid ]]; then
+      out=$(rex window new picker -s "$sid" --json --env OCTO_TODO -- "$self" __open "$1")
+      wid=$(jq -r '.window_id' <<< "$out")
+      rex window move -s "$sid" "$wid" --index 1 > /dev/null 2>&1 || true
+    else
+      rex split -s "$sid" -b "$anchor" --split=left --env OCTO_TODO -- "$self" __open "$1" > /dev/null
+      # the Claudes (see claude_pane) took the whole tab when the picker pane closed, and the picker is only beside
+      # the first pane: they go back in one column, on its right
+      prev=$anchor
+      for b in $(jq -r --arg a "$anchor" 'first(.windows[] | select(.label == "picker")) | .layers[].blocks[]
+        | select(((.label // "") | test("^claude(-|$)")) and .block_id != $a) | .block_id' <<< "$view"); do
+        rex block move -s "$sid" "$b" below "$prev" > /dev/null 2>&1 || true
+        prev=$b
+      done
+    fi
+  fi
+  show_session "$sid" "$wid" || warn "the review is in the $label session of Rex"
+}
+
+# The user closed the picker pane (the picker itself never closes it, see __open): end the Rex session when nothing
+# else is left in it, as Rex keeps a session with no tab. A failed listing says nothing about the tabs: it stays.
+leave_session() {
+  local view
+  view=$(rex window ls -s "$rex_session" --json 2>/dev/null) || return 0
+  if [[ -z $(jq -r --arg b "${REX_BLOCK:-}" '.windows[].layers[].blocks[] | select(.block_id != $b) | .block_id' \
+    <<< "$view") ]]; then
+    rex kill "$rex_session" > /dev/null 2>&1 || true
+  fi
+}
+
+# is_alive <session> <output of rex_live>
+is_alive() {
+  [[ $'\n'$2$'\n' == *$'\n'"$1"$'\n'* ]]
+}
+
+# Normalized PR URLs in stdin, deduped, in input order
+extract_pr_urls() {
+  { grep -oE 'https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls?/[0-9]+' || true; } |
+    sed -E 's#^https?://github\.com/([^/]+)/([^/]+)/pulls?/#https://github.com/\1/\2/pull/#' |
+    awk '!seen[$0]++'
+}
+
+# Sets `urls` to the PR URLs in $1
+read_urls() {
+  local u others
+  urls=()
+  while IFS= read -r u; do
+    if [[ -n $u ]]; then
+      urls+=("$u")
+    fi
+  done <<< "$(extract_pr_urls <<< "$1")"
+  others=$(grep -oE 'https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(issues|discussions)/[0-9]+' <<< "$1" | tr '\n' ' ' || true)
+  if [[ -n $others ]]; then
+    warn "ignoring non-PR URLs: ${others% }"
+  fi
+  if [[ ${#urls[@]} -eq 0 ]]; then
+    warn "no GitHub PR URL found"
+    usage
+    exit 1
+  fi
+}
+
+# Sets n_done, n_total, n_live (open items with a session in $3) and n_loading (those of n_live not in the ready
+# sessions $4) for section $1 of parsed items $2
+count_section() {
+  local sec st url
+  n_done=0 n_total=0 n_live=0 n_loading=0
+  while IFS=$'\037' read -r _ sec st url _; do
+    [[ -n $url && $sec == "$1" ]] || continue
+    case $st in
+      x)
+        n_done=$((n_done + 1))
+        n_total=$((n_total + 1))
+        ;;
+      ' ')
+        n_total=$((n_total + 1))
+        if is_alive "$(session_of "$url")" "${3:-}"; then
+          n_live=$((n_live + 1))
+          if ! is_alive "$(session_of "$url")" "${4:-}"; then
+            n_loading=$((n_loading + 1))
+          fi
+        fi
+        ;;
+    esac
+  done <<< "$2"
+}
+
+progress_text() {
+  if ((n_total)); then
+    echo "$n_done/$n_total done"
+  else
+    echo "nothing to review"
+  fi
+}
+
+# Urls of section $1's items in state $2, in file order
+section_urls() {
+  local sec st url
+  while IFS=$'\037' read -r _ sec st url _; do
+    if [[ -n $url && $sec == "$1" && $st == "$2" ]]; then
+      echo "$url"
+    fi
+  done <<< "$(parse_items)"
+}
+
+new_tmp() {
+  local dir
+  dir=$(dirname "$todo")
+  mkdir -p "$dir"
+  mktemp "$dir/.review.XXXXXX"
+}
+
+# set_state <from-states> <to-state> <url>...: rewrite the items of those urls that are in one of the from states
+set_state() {
+  local from=$1 to=$2 tmp
+  shift 2
+  printf '%s\n' "$@" > "$work/want"
+  tmp=$(new_tmp)
+  FROM=$from TO=$to awk '
+    FNR == NR { want[$0] = 1; next }
+    {
+      match($0, /^ */)
+      ind = substr($0, 1, RLENGTH)
+      line = substr($0, RLENGTH + 1)
+    }
+    substr(line, 1, 3) == "- [" && substr(line, 5, 2) == "] " && index(ENVIRON["FROM"], substr(line, 4, 1)) {
+      rest = substr(line, 7)
+      sp = index(rest, " ")
+      if ((sp ? substr(rest, 1, sp - 1) : rest) in want) $0 = ind "- [" ENVIRON["TO"] "] " rest
+    }
+    { print }' "$work/want" "$todo" > "$tmp"
+  mv -f "$tmp" "$todo"
+}
+
+# Append the lines of $work/new to section $1, creating it at the end of the file
+append_items() {
+  local tmp
+  tmp=$(new_tmp)
+  touch "$todo"
+  HEAD=$1 ITEMS=$work/new awk '
+    BEGIN { while ((getline l < ENVIRON["ITEMS"]) > 0) items[++n] = l }
+    FNR == NR {
+      if (/^## /) {
+        insec = !hl && substr($0, 4) == ENVIRON["HEAD"]
+        if (insec) hl = FNR
+      }
+      blank = $0 ~ /^[[:space:]]*$/
+      if (insec && !blank) last = FNR
+      total = FNR
+      next
+    }
+    {
+      print
+      if (FNR == last) {
+        if (last == hl) print ""
+        for (i = 1; i <= n; i++) print items[i]
+      }
+    }
+    END {
+      if (hl) exit
+      if (total && !blank) print ""
+      print "## " ENVIRON["HEAD"]
+      print ""
+      for (i = 1; i <= n; i++) print items[i]
+    }' "$todo" "$todo" > "$tmp"
+  mv -f "$tmp" "$todo"
+}
+
+# Re-derive the stack tree of section $1 from GitHub and rewrite its items: a PR whose base branch is the head
+# branch of another item of the section in the same repo nests under it (2 spaces per level), parents first.
+# Branches are cached in $work/br (url, head, base); a failed lookup leaves the todo untouched.
+restack_section() {
+  local sec=$1 i failed=0 tmp list
+  parse_items | HEAD=$sec awk 'BEGIN { FS = "\037" } $2 == ENVIRON["HEAD"] { print $4 }' > "$work/securls"
+  [[ -s $work/securls ]] || return 0
+  touch "$work/br"
+  lines_to_list "$(awk 'FILENAME == ARGV[1] { have[$1] = 1; next } !($0 in have) && !seen[$0]++' "$work/br" "$work/securls")"
+  if [[ ${#list[@]} -gt 0 ]]; then
+    gh_lookup headRefName,baseRefName "${list[@]}"
+    for i in "${!list[@]}"; do
+      if gh_ok "$i" "${list[i]}"; then
+        printf '%s\t%s\t%s\n' "${list[i]}" "$(gh_field "$i" headRefName)" "$(gh_field "$i" baseRefName)" >> "$work/br"
+      else
+        failed=1
+      fi
+    done
+  fi
+  if ((failed)); then
+    warn "restack skipped: ${sec%% *}"
+    return 0
+  fi
+
+  tmp=$(new_tmp)
+  HEAD=$sec BR=$work/br awk '
+    function item(   rest, sp) {
+      match($0, /^ */)
+      iline = substr($0, RLENGTH + 1)
+      if (!(substr(iline, 1, 3) == "- [" && substr(iline, 5, 2) == "] " && index(" x-", substr(iline, 4, 1)))) return 0
+      rest = substr(iline, 7)
+      sp = index(rest, " ")
+      iurl = sp ? substr(rest, 1, sp - 1) : rest
+      return iurl ~ /^https:\/\/github\.com\/[^\/]+\/[^\/]+\/pull\/[0-9]+$/
+    }
+    function emit(i, d,   c) {
+      out++
+      ord[out] = i
+      dep[out] = d
+      for (c = 1; c <= n; c++) if (par[c] == i) emit(c, d + 1)
+    }
+    # parent: same repo, head branch = base branch; the first one that is not merged/closed, else the first
+    function build(   i, j, b, first, pick, c, s) {
+      for (i = 1; i <= n; i++) {
+        b = base[url[i]]
+        first = pick = 0
+        for (j = 1; j <= n && b != ""; j++) {
+          if (j == i || repo[j] != repo[i] || head[url[j]] != b) continue
+          if (!first) first = j
+          if (st[j] != "-") { pick = j; break }
+        }
+        par[i] = pick ? pick : first
+      }
+      for (i = 1; i <= n; i++) {
+        c = i
+        for (s = 0; s < n && par[c]; s++) {
+          c = par[c]
+          if (c == i) { cyc[i] = 1; break }
+        }
+      }
+      for (i = 1; i <= n; i++) if (cyc[i]) par[i] = 0
+      for (i = 1; i <= n; i++) if (!par[i]) emit(i, 0)
+      built = 1
+      insec = 0
+    }
+    BEGIN {
+      while ((getline l < ENVIRON["BR"]) > 0) {
+        split(l, f, "\t")
+        head[f[1]] = f[2]
+        base[f[1]] = f[3]
+      }
+    }
+    FNR == NR {
+      if (/^## /) insec = substr($0, 4) == ENVIRON["HEAD"]
+      else if (insec && item()) {
+        n++
+        st[n] = substr(iline, 4, 1)
+        url[n] = iurl
+        txt[n] = iline
+        split(iurl, p, "/")
+        repo[n] = p[4] "/" p[5]
+      }
+      next
+    }
+    {
+      if (!built) build()
+      if (/^## /) insec = substr($0, 4) == ENVIRON["HEAD"]
+      else if (insec && item()) {
+        k++
+        pre = ""
+        for (x = 0; x < dep[k]; x++) pre = pre "  "
+        print pre txt[ord[k]]
+        next
+      }
+      print
+    }' "$todo" "$todo" > "$tmp"
+  mv -f "$tmp" "$todo"
+}
+
+# gh pr view --json $1 for each url in parallel: result i in $work/gh.<i>.json, stderr in $work/gh.<i>.err
+gh_lookup() {
+  local fields=$1 i=0 url
+  shift
+  rm -f "$work"/gh.*
+  for url in "$@"; do
+    { gh pr view "$url" --json "$fields" > "$work/gh.$i.json" 2> "$work/gh.$i.err" || : > "$work/gh.$i.failed"; } &
+    i=$((i + 1))
+  done
+  wait
+}
+
+# Whether lookup $1 worked; warns about url $2 when it didn't
+gh_ok() {
+  if [[ ! -e "$work/gh.$1.failed" ]] && jq -e 'type == "object"' "$work/gh.$1.json" > /dev/null 2>&1; then
+    return 0
+  fi
+  warn "lookup failed for $(alias_of "$2"): $(head -1 "$work/gh.$1.err")"
+  return 1
+}
+
+gh_field() {
+  jq -r --arg f "$2" '.[$f] // "" | tostring | gsub("[\t\n\r]"; " ")' "$work/gh.$1.json"
+}
+
+# Sets heading, reason and others (extra output lines) for the PRs in ok_urls/titles/branches
+detect_section() {
+  heading=$(date +%Y-%m-%d) reason="" others=""
+}
+
+# Add PR urls to the todo; sets target to the section that holds them (empty when none does)
+add_urls() {
+  local items url sec st u found first_sec="" several=0 existing=() new=() merged=() i b
+  target=""
+  items=$(parse_items)
+  for url in "$@"; do
+    found=0
+    while IFS=$'\037' read -r _ sec st u _; do
+      if [[ $u == "$url" ]]; then
+        found=1
+        break
+      fi
+    done <<< "$items"
+    if ((found)); then
+      existing+=("$url")
+      if [[ -n $sec && -z $first_sec ]]; then
+        first_sec=$sec
+      elif [[ -n $sec && $sec != "$first_sec" ]]; then
+        several=1
+      fi
+    else
+      new+=("$url")
+    fi
+  done
+  if [[ ${#existing[@]} -gt 0 ]]; then
+    echo "already in todo: $(aliases_of "${existing[@]}")"
+  fi
+  target=$first_sec
+  [[ ${#new[@]} -gt 0 ]] || return 0
+
+  gh_lookup state,title,headRefName,baseRefName "${new[@]}"
+  ok_urls=() titles=() branches=() states=()
+  for i in "${!new[@]}"; do
+    if gh_ok "$i" "${new[i]}"; then
+      ok_urls+=("${new[i]}")
+      titles+=("$(gh_field "$i" title)")
+      b=$(gh_field "$i" headRefName)
+      branches+=("$b")
+      states+=("$(gh_field "$i" state)")
+      printf '%s\t%s\t%s\n' "${new[i]}" "$b" "$(gh_field "$i" baseRefName)" >> "$work/br"
+    fi
+  done
+  [[ ${#ok_urls[@]} -gt 0 ]] || return 0
+
+  reason="" others=""
+  if [[ -n $name ]]; then
+    heading=$(heading_by_word "$name")
+    heading=${heading:-$name}
+  elif [[ -n $first_sec ]]; then
+    heading=$first_sec
+    if ((several)); then
+      warn "these PRs are in several sections; adding to the first: $first_sec"
+    fi
+  else
+    detect_section
+  fi
+
+  : > "$work/new"
+  for i in "${!ok_urls[@]}"; do
+    st=" "
+    if [[ ${states[i]} != OPEN ]]; then
+      st="-"
+      merged+=("${ok_urls[i]}")
+    fi
+    echo "- [$st] ${ok_urls[i]}${titles[i]:+ ${titles[i]}}" >> "$work/new"
+  done
+  append_items "$heading"
+  restack_section "$heading"
+
+  echo "octo: ${#ok_urls[@]} PRs → $heading${reason:+ $reason}"
+  if [[ -n $others ]]; then
+    echo "$others"
+  fi
+  if [[ ${#merged[@]} -gt 0 ]]; then
+    echo "skipped merged: $(aliases_of "${merged[@]}")"
+  fi
+  target=$heading
+}
+
+# Sets `list` to the lines of $1
+lines_to_list() {
+  local l
+  list=()
+  while IFS= read -r l; do
+    if [[ -n $l ]]; then
+      list+=("$l")
+    fi
+  done <<< "$1"
+}
+
+# Sets row_depth, row_url, row_st, row_title and row_alias to section $1's items in file order
+load_rows() {
+  local d sec st url title
+  row_depth=() row_url=() row_st=() row_title=() row_alias=()
+  while IFS=$'\037' read -r d sec st url title; do
+    if [[ -n $url && $sec == "$1" ]]; then
+      row_depth+=("$d")
+      row_url+=("$url")
+      row_st+=("$st")
+      row_title+=("$title")
+      row_alias+=("$(alias_of "$url")")
+    fi
+  done <<< "$(parse_items)"
+}
+
+# Index of url $1 in row_url, -1 when absent
+row_index() {
+  local i
+  for i in "${!row_url[@]}"; do
+    if [[ ${row_url[i]} == "$1" ]]; then
+      echo "$i"
+      return
+    fi
+  done
+  echo -1
+}
+
+# Where row $1 sits in its stack: "<level> of <levels>", plus " · on <parent>" below the root; nothing for a lone PR
+stack_text() {
+  local i=$1 d=${row_depth[$1]} m=${row_depth[$1]} p j out
+  for ((j = i + 1; j < ${#row_depth[@]} && row_depth[j] > d; j++)); do
+    if [[ ${row_depth[j]} -gt $m ]]; then
+      m=${row_depth[j]}
+    fi
+  done
+  if [[ $m -eq 0 ]]; then
+    return 0
+  fi
+  out="$((d + 1)) of $((m + 1))"
+  if [[ $d -gt 0 ]]; then
+    for ((p = i - 1; p >= 0; p--)); do
+      [[ ${row_depth[p]} -ge $d ]] || break
+    done
+    if [[ $p -ge 0 ]]; then
+      out="$out · on ${row_alias[p]}"
+    fi
+  fi
+  echo "$out"
+}
+
+# Render gh pr view JSON $1 as the picker preview of the PR with alias $2 and stack text $3
+render_preview() {
+  jq -r --arg alias "$2" --arg stack "${3:-}" '
+    def c($code): "\u001b[\($code)m\(.)\u001b[0m";
+    def lbl: . + "         " | .[:9] | c(2);
+    def ago: (now - fromdate) as $s
+      | if $s < 3600 then "\($s / 60 | floor)m ago"
+        elif $s < 86400 then "\($s / 3600 | floor)h ago"
+        else "\($s / 86400 | floor)d ago" end;
+    def check: if .__typename == "StatusContext" then .state // ""
+      elif .status != "COMPLETED" then "PENDING"
+      else .conclusion // "" end;
+    [.statusCheckRollup[]? | check] as $checks
+    | ($checks | map(select(IN("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"))) | length) as $failed
+    | ($checks | map(select(IN("PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", ""))) | length) as $pending
+    | (.url | capture("github\\.com/(?<repo>[^/]+/[^/]+)/pull/(?<n>[0-9]+)")) as $u
+    | ($alias | c(1)) + ("  \($u.repo)#\($u.n)" | c(2)),
+      (.title | c(1)),
+      "",
+      ("state" | lbl) + (if .state == "MERGED" then "merged" | c(35)
+        elif .state == "CLOSED" then "closed" | c(31)
+        elif .isDraft then "draft" | c(33)
+        else "open" | c(32) end),
+      ("diff" | lbl) + ("+\(.additions)" | c(32)) + " " + ("−\(.deletions)" | c(31)) + (" · \(.changedFiles) files" | c(2)),
+      ("branch" | lbl) + .baseRefName + (" ← " | c(2)) + .headRefName,
+      (if $stack != "" then ("stack" | lbl) + $stack else empty end),
+      ("review" | lbl) + ((.reviewDecision // "") as $d
+        | if $d == "" then "none" | c(2)
+          else $d | ascii_downcase | gsub("_"; " ") | c(if $d == "APPROVED" then 32 elif $d == "CHANGES_REQUESTED" then 31 else 33 end) end),
+      ("checks" | lbl) + (if ($checks | length) == 0 then "none" | c(2)
+        else ("✓ \($checks | length - $failed - $pending)" | c(32)) + "  " + ("✗ \($failed)" | c(31)) + "  " + ("● \($pending)" | c(33)) end),
+      ("author" | lbl) + (.author.login // ""),
+      ("updated" | lbl) + (.updatedAt | ago)
+  ' "$1"
+}
+
+# PR picker rows: url, preview file, then the shown glyph, alias and title
+picker_rows() {
+  local i w=0 n s a pad tree line
+  for i in "${!row_alias[@]}"; do
+    n=$((2 * row_depth[i] + ${#row_alias[i]}))
+    if [[ $n -gt $w ]]; then
+      w=$n
+    fi
+  done
+  for i in "${!row_url[@]}"; do
+    s=$(session_of "${row_url[i]}")
+    a=${row_alias[i]}
+    # printf pads by bytes and the tree prefix has a multibyte └, so the padding is done by hand
+    printf -v pad '%*s' $((w - 2 * row_depth[i] - ${#a})) ''
+    tree=$(tree_prefix "${row_depth[i]}")
+    case ${row_st[i]} in
+      x) line="${c_dim_green}✓ $tree$a$pad ${row_title[i]}${c_reset}" ;;
+      -) line="${c_dim}– $tree$a$pad ${row_title[i]}  merged${c_reset}" ;;
+      *)
+        if is_alive "$s" "$ready"; then
+          line="${c_green}●${c_reset} $tree${c_cyan}$a${c_reset}$pad ${row_title[i]}"
+          # poll_news found something newer than the review
+          if [[ -e ${OCTO_WORK:-$work}/preview/$s.news ]]; then
+            line="$line  ${c_yellow}● new${c_reset}"
+          fi
+        elif is_alive "$s" "$live"; then
+          line="${c_yellow}◌${c_reset} $tree${c_cyan}$a${c_reset}$pad ${row_title[i]}  ${c_dim}loading${c_reset}"
+        else
+          line="○ $tree${c_cyan}$a${c_reset}$pad ${row_title[i]}"
+        fi
+        ;;
+    esac
+    printf '%s\037%s\037%s\n' "${row_url[i]}" "${OCTO_WORK:-$work}/preview/$s" "$line"
+  done
+}
+
+# The PR picker of section $1 as it is now: its header on line 1, then its rows. Reloads the rows, live and ready.
+picker_content() {
+  local loading="" tabs
+  load_rows "$1"
+  tabs=$(rex_tabs)
+  live=$(cut -f1 <<< "$tabs")
+  ready=$(awk -F'\t' '$3 == "ready" { print $1 }' <<< "$tabs")
+  count_section "$1" "$(parse_items)" "$live" "$ready"
+  if ((n_loading)); then
+    loading=" · $n_loading loading"
+  fi
+  echo "$(progress_text) · $n_live live$loading"
+  picker_rows
+}
+
+# Picker position (1-based): url $1 when $2 is "same" or it is still open, else the next open item after it,
+# wrapping; the first open item when $1 is empty
+cursor_pos() {
+  local n=${#row_url[@]} at k j
+  at=$(row_index "$1")
+  if [[ $at -ge 0 && ($2 == "same" || ${row_st[at]} == " ") ]]; then
+    echo $((at + 1))
+    return
+  fi
+  for ((k = 1; k <= n; k++)); do
+    j=$(((at + k + n) % n))
+    if [[ ${row_st[j]} == " " ]]; then
+      echo $((j + 1))
+      return
+    fi
+  done
+  echo $((at >= 0 ? at + 1 : 1))
+}
+
+# step_from <url> <1|-1>: index of the next open item with a live session that way, wrapping; empty when none
+step_from() {
+  local n=${#row_url[@]} at k j
+  at=$(row_index "$1")
+  for ((k = 1; k <= n; k++)); do
+    j=$((((at + $2 * k) % n + n) % n))
+    if [[ ${row_st[j]} == " " ]] && is_alive "$(session_of "${row_url[j]}")" "$live"; then
+      echo "$j"
+      return
+    fi
+  done
+}
+
+# Run by the nvim of a session: it labels the session ready, with the time this nvim started, once octo's review
+# layout is up. Until then the picker shows the PR as loading. The time is what poll_news asks GitHub for news since.
+ready_lua='local t0 = os.time()
+local t = vim.uv.new_timer()
+t:start(300, 300, vim.schedule_wrap(function()
+  local m = package.loaded["octo.reviews"]
+  for _, r in pairs(m and m.reviews or {}) do
+    if r.layout and r.layout.ready then
+      t:stop()
+      vim.system({ "rex", "block", "rename", vim.env.REX_BLOCK, vim.env.OCTO_SESSION .. " ready " .. t0 })
+      return
+    end
+  end
+end))'
+
+start_session() {
+  local s out
+  s=$(session_of "$1")
+  if ! is_alive "$s" "$live"; then
+    # a fresh nvim has everything there is so far
+    rm -f "$work/preview/$s.news"
+    out=$(rex run -s "$rex_session" --label "$s" --focus=false --json --env OCTO_TODO --env "OCTO_SESSION=$s" \
+      --env "OCTO_SESSION_PR=$1" -- nvim -n -c "Octo $1" -c "lua ${ready_lua//$'\n'/ }") || {
+      warn "could not start $s"
+      return 0
+    }
+    rex window rename -s "$rex_session" "$(jq -r '.window_id' <<< "$out")" "$(alias_of "$1")" > /dev/null || true
+  fi
+}
+
+# What happened on a PR since a time: comments, reviews (a reply in a thread is one too), commits, force pushes
+news_query='query($owner: String!, $name: String!, $number: Int!, $since: DateTime!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    state
+    timelineItems(since: $since, first: 100,
+        itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+      nodes { __typename
+        ... on IssueComment { author { login } }
+        ... on PullRequestReview { author { login } }
+      } } } } }'
+
+# The state of PR url $1 (OPEN, MERGED or CLOSED), \037, then what is new on it since time $2 (epoch), in a few words:
+# comments and reviews by others, and commits; nothing there when there is no news. Fails when GitHub could not be
+# asked.
+news_of() {
+  local path=${1#https://github.com/} repo
+  repo=${path#*/}
+  gh api graphql -f query="$news_query" -f "owner=${path%%/*}" -f "name=${repo%%/*}" \
+    -F "number=${path##*/}" -f "since=$(date -u -r "$2" +%Y-%m-%dT%H:%M:%SZ)" 2> /dev/null | jq -r '
+      .data.viewer.login as $me | .data.repository.pullRequest.state as $st
+      | .data.repository.pullRequest.timelineItems.nodes as $t
+      | [$t[] | select(.__typename == "IssueComment" or .__typename == "PullRequestReview")
+          | .author.login // "ghost" | select(. != $me)] as $by
+      | [(if ($by | length) == 0 then empty
+          else "\($by | length) comment\(if ($by | length) > 1 then "s" else "" end) or review\(
+            if ($by | length) > 1 then "s" else "" end) by \($by | unique | join(", "))" end),
+         (if any($t[]; .__typename == "PullRequestCommit" or .__typename == "HeadRefForcePushedEvent")
+          then "new commits" else empty end)]
+      | "\($st)\u001f\(join(" · "))"'
+}
+
+# Ask GitHub what is new on the PRs of section $OCTO_SEC since the nvim of each started (the time in the label of
+# its tab, see ready_lua). A PR with news gets the file
+# $OCTO_WORK/preview/<session>.news, the line its picker preview ends with, and a ● after the name of its tab. An
+# open PR merged or closed since has nothing left to review: it is marked so (as sync_rows does) and its tab closes;
+# the tab of one marked so before is one the user opened again, and stays. A failed lookup leaves the PR as it was.
+# Run by __tick: nothing goes to stdout.
+poll_news() {
+  local tabs i s f w sid at out state text
+  tabs=$(rex_tabs)
+  load_rows "$OCTO_SEC"
+  for i in "${!row_url[@]}"; do
+    s=$(session_of "${row_url[i]}")
+    f=$OCTO_WORK/preview/$s.news
+    read -r w sid at <<< "$(awk -F'\t' -v s="$s" '$1 == s { print $2, $4, $5; exit }' <<< "$tabs")"
+    # no review tab, or one that is not ready: there is no time to ask since
+    if [[ ! $at =~ ^[0-9]+$ ]]; then
+      rm -f "$f"
+      continue
+    fi
+    out=$(news_of "${row_url[i]}" "$at") || continue
+    IFS=$'\037' read -r state text <<< "$out"
+    if [[ ${row_st[i]} == " " && ($state == MERGED || $state == CLOSED) ]]; then
+      set_state " " "-" "${row_url[i]}"
+      rex window close -s "$sid" "$w" > /dev/null 2>&1 || true
+      rm -f "$f"
+      continue
+    fi
+    if [[ -n $text ]]; then
+      printf '%s\n' "${c_dim}news     ${c_reset}${c_yellow}$text${c_reset}" > "$f"
+    else
+      rm -f "$f"
+    fi
+    rex window rename -s "$sid" "$w" "${row_alias[i]}${text:+ ●}" > /dev/null 2>&1 || true
+  done
+}
+
+# octo news <section>: for each PR under review, what is new since its review loaded
+cmd_news() {
+  local tabs i at out state text
+  load_rows "$1"
+  tabs=$(rex_tabs)
+  for i in "${!row_url[@]}"; do
+    [[ ${row_st[i]} == " " ]] || continue
+    at=$(awk -F'\t' -v s="$(session_of "${row_url[i]}")" '$1 == s { print $5; exit }' <<< "$tabs")
+    if [[ ! $at =~ ^[0-9]+$ ]]; then
+      text="no review loaded"
+    elif out=$(news_of "${row_url[i]}" "$at"); then
+      IFS=$'\037' read -r state text <<< "$out"
+      text="${text:-nothing new} (since $(date -r "$at" '+%m-%d %H:%M'))"
+      if [[ $state != OPEN ]]; then
+        text="$(tr '[:upper:]' '[:lower:]' <<< "$state") on GitHub (the PR picker closes its tab)"
+      fi
+    else
+      text="could not ask GitHub"
+    fi
+    echo "${row_alias[i]}  $text"
+  done
+}
+
+# octo refresh <ref>...: a fresh nvim on each PR, as ctrl-r in the PR picker. Comment text not saved in the old
+# one is lost. The PR picker drops the news mark of the PR the next time it asks GitHub.
+cmd_refresh() {
+  local ref url sec st u s
+  [[ $# -gt 0 ]] || die "usage: octo refresh <ref>..."
+  for ref in "$@"; do
+    url=$(resolve_ref "$ref")
+    while IFS=$'\037' read -r _ sec st u _; do
+      [[ $u != "$url" ]] || break
+    done <<< "$(parse_items)"
+    rex_session=$(section_session "$sec")
+    if [[ $st != " " || -z $rex_session ]]; then
+      warn "$(alias_of "$url") is not under review: it is done, merged or closed, or its section is not open"
+      continue
+    fi
+    s=$(session_of "$url")
+    kill_session "$s" || true
+    live=$(rex_live | grep -vxF "$s" || true)
+    start_session "$url"
+    echo "refreshed: $(alias_of "$url")"
+  done
+}
+
+# Sets bin and home to the Claude Code that runs in folder $1 and its config folder
+claude_for() {
+  bin=claude home=$HOME/.claude
+}
+
+# Whether the Claude Code in bin may start for section $1
+claude_guard() {
+  :
+}
+
+# The Claude Code of section $1, whose Rex session is $2: an interactive claude in a pane labelled claude, on the
+# right of the PR picker, which goes through the section's PRs and their comments as the octo skill (/octo) says.
+# Sets pane to its block and wid to its tab, starting it when it is not there or it ended (its pane goes, see
+# pane_ended and drop_pane): with the conversation it had before when Claude still has it (its id and folder are kept
+# next to the todo: a conversation is resumed from the folder it began in), else a new one that begins with /octo. With
+# no picker tab, it gets a picker tab of its own, first, where the picker joins it later (see enter_section). It ends
+# with its session (see end_section and leave_session).
+# - $3 names another Claude of the section (see claude_pick), in a pane labelled claude-$3 with a conversation of its
+#   own (kept in claude/named/<label>/$3: a section label starts with octo-, never named); none is the main one,
+#   labelled claude. A Claude that starts goes below the lowest Claude of the picker tab
+#   (Rex lists a tab's panes top to bottom), else on the right of the picker.
+# - claude_for picks the Claude Code that runs in its folder, and claude_guard can refuse to start it.
+# - claude runs under a shell: when the user quits it, the pane stays at a prompt instead of closing with it.
+# - The disableAgentView setting keeps Claude in its pane: left arrow on an empty prompt does not move it to the
+#   background. It is a --settings flag, not CLAUDE_CODE_DISABLE_AGENT_VIEW: a wrapper of claude can drop CLAUDE*
+#   variables.
+# - The rules are one line: they pass through rex and a shell as one argument.
+# - The pane is not focused here: the caller does that when a user asked.
+claude_pane() {
+  local sec=$1 sid=$2 label=claude${3:+-$3} view state cid owner dir out rules args anchor where cmd bin home
+  view=$(rex window ls -s "$sid" --json 2>/dev/null || true)
+  read -r wid pane <<< "$(jq -r --arg l "$label" 'first(.windows[] | .window_id as $w | .layers[].blocks[]
+    | select(.label == $l) | "\($w) \(.block_id)") // empty' <<< "$view")"
+  if [[ -n $pane ]]; then
+    pane_ended "$sid" "$pane" || return 0
+    drop_pane "$sid" "$pane"
+    view=$(rex window ls -s "$sid" --json 2>/dev/null || true)
+  fi
+  state=$(dirname "$todo")/claude/${3:+named/}$(rex_label "$sec")${3:+/$3}
+  cid="" dir=""
+  if [[ -f $state ]]; then
+    { read -r cid && IFS= read -r dir; } < "$state" || true
+  fi
+  # a conversation of the other account (from before a switch) can't be resumed: it starts a new one
+  if [[ -n $cid && -d $dir ]] && claude_for "$dir" && compgen -G "$home/projects/*/$cid.jsonl" > /dev/null; then
+    args=(--resume "$cid")
+  else
+    cid=$(uuidgen | tr '[:upper:]' '[:lower:]')
+    # the folder of the clones of the first PR's owner, where its repos are side by side
+    load_rows "$sec"
+    owner=$(cut -d/ -f4 <<< "${row_url[0]:-}")
+    dir=$HOME/ghq/github.com/$owner
+    [[ -n $owner && -d $dir ]] || dir=$HOME
+    claude_for "$dir"
+    mkdir -p "${state%/*}"
+    printf '%s\n' "$cid" "$dir" > "$state"
+    args=(--session-id "$cid" -- "/octo $sec")
+  fi
+  claude_guard "$sec" || return 1
+  rules="This Claude Code belongs to the octo review section '$sec': the user reviews its PRs in the other tabs \
+of this Rex session. Work as the octo skill (/octo) says. Unless the user asks for it in this session, never post \
+or edit a comment, resolve a thread, approve or submit a review, mark a PR done or refresh a review."
+  cmd=(--label "$label" --focus=false -c "$dir" --json --env OCTO_TODO --env "OCTO_SECTION=$sec"
+    -- sh -c '"$@"; exec "$SHELL" -l' sh "$bin" --settings '{"disableAgentView":true}'
+    --append-system-prompt "$rules" "${args[@]}")
+  read -r wid anchor where <<< "$(jq -r 'first(.windows[] | select(.label == "picker") | "\(.window_id) \(
+    ([.layers[].blocks[] | select((.label // "") | test("^claude(-|$)"))] | last // empty | .block_id + " below")
+    // (first(.layers[].blocks[] | select(.label == "picker")) // .layers[0].blocks[0] | .block_id + " right"))")
+    // empty' <<< "$view")"
+  if [[ -n $anchor ]]; then
+    out=$(rex split -s "$sid" -b "$anchor" --split="$where" "${cmd[@]}") || {
+      warn "could not start Claude"
+      return 1
+    }
+  else
+    out=$(rex run -s "$sid" "${cmd[@]}") || {
+      warn "could not start Claude"
+      return 1
+    }
+    wid=$(jq -r '.window_id' <<< "$out")
+    rex window rename -s "$sid" "$wid" picker > /dev/null || true
+    rex window move -s "$sid" "$wid" --index 1 > /dev/null 2>&1 || true
+  fi
+  pane=$(jq -r '.block_ids[0]' <<< "$out")
+}
+
+# Which Claude of section $1 (Rex session $2) ctrl-g goes to (see claude_pane): prints its name, nothing for the main
+# one, or the id of a pane where a Claude octo didn't start runs (one the user started in a shell of the session).
+# With no Claude in the session that is the main one; else the user picks one of the section's Claudes (octo's panes,
+# the panes Claude runs in, marked running, and the names with a conversation kept) or types a name, an existing one
+# or a new one: lowercased, what is not a letter or digit as a dash, main for the main one. Returns 1 when the user
+# goes back (esc) or types no letter or digit.
+claude_pick() {
+  local view w wl b l child fg mark main=main any="" dir f q out rc=0 rows=()
+  view=$(rex window ls -s "$2" --json 2>/dev/null || true)
+  # every pane but the reviews (nvim) and the picker, top to bottom. Claude runs in one when it is in front (started
+  # from a shell), or in octo's pane while its wrapper is the pane's program (bash in front: see claude_pane)
+  while IFS=$'\037' read -r w wl b l; do
+    [[ -n $b ]] || continue
+    IFS=$'\037' read -r child fg <<< "$(rex "do" com.superlogical.terminal.process -s "$2" -b "$b" --json \
+      2>/dev/null | jq -r '"\(.child.name // "")\u001f\(.foreground.name // "")"' || true)"
+    mark=""
+    if [[ $fg == claude* || ($child == bash && ($l == claude || $l == claude-*)) ]]; then
+      mark=" ● running"
+    fi
+    case $l in
+      claude) main=main$mark any=1 ;;
+      claude-*) rows+=("${l#claude-}"$'\037'"${l#claude-}$mark") any=1 ;;
+      *)
+        if [[ -n $mark ]]; then
+          rows+=("$b"$'\037'"${l:-a pane}$mark, not started by octo${wl:+ (tab $wl)}") any=1
+        fi
+        ;;
+    esac
+  done <<< "$(jq -r '.windows[] | .window_id as $w | (.label // "") as $wl | .layers[].blocks[]
+    | select((.label // "") | startswith("octo-") or . == "picker" | not)
+    | [$w, $wl, .block_id, .label // ""] | join("\u001f")' <<< "$view")"
+  [[ -n $any ]] || return 0
+  dir=$(dirname "$todo")/claude/named/$(rex_label "$1")
+  for f in "$dir"/*; do
+    [[ -f $f ]] && rows+=("${f##*/}"$'\037'"${f##*/}")
+  done
+  out=$(printf '%s\n' "main"$'\037'"$main" ${rows[@]+"${rows[@]}"} | awk -F'\037' '!seen[$1]++' |
+    fzf "${fzf_style[@]}" --disabled --print-query --delimiter=$'\037' --with-nth=2 --border-label=" claude " \
+      --header='⏎ go to it · or type a name: a new Claude below' \
+      --footer='esc back') || rc=$?
+  [[ $rc -eq 0 ]] || return 1
+  q=$(head -1 <<< "$out")
+  if [[ -n $q ]]; then
+    q=$(tr '[:upper:]' '[:lower:]' <<< "$q" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')
+    [[ -n $q ]] || return 1
+  else
+    q=$(sed -n 2p <<< "$out")
+    q=${q%%$'\037'*}
+  fi
+  [[ $q == main ]] || echo "$q"
+}
+
+# Follow GitHub for rows $@ (indexes): a merged or closed PR is marked -, a reopened one is open again, then the
+# stack of section $sec and the previews are rebuilt. Reloads the rows, so the indexes are stale afterwards.
+sync_rows() {
+  local i k=0 url f s urls=() gone=() back=()
+  for i in "$@"; do
+    urls+=("${row_url[i]}")
+  done
+  [[ ${#urls[@]} -gt 0 ]] || return 0
+  gh_lookup "$preview_fields" "${urls[@]}"
+  for i in "$@"; do
+    url=${row_url[i]}
+    if gh_ok "$k" "$url"; then
+      cp "$work/gh.$k.json" "$work/pr/$(session_of "$url")"
+      printf '%s\t%s\t%s\n' "$url" "$(gh_field "$k" headRefName)" "$(gh_field "$k" baseRefName)" >> "$work/br"
+      if [[ ${row_st[i]} == " " ]]; then
+        case $(gh_field "$k" state) in
+          MERGED|CLOSED) gone+=("$url") ;;
+        esac
+      elif [[ ${row_st[i]} == "-" && $(gh_field "$k" state) == OPEN ]]; then
+        back+=("$url")
+      fi
+    fi
+    k=$((k + 1))
+  done
+  if [[ ${#gone[@]} -gt 0 ]]; then
+    set_state " " "-" "${gone[@]}"
+    # nothing is left to review on them
+    for url in "${gone[@]}"; do
+      kill_session "$(session_of "$url")" || true
+    done
+    echo "merged/closed: $(aliases_of "${gone[@]}") · their tabs closed"
+  fi
+  if [[ ${#back[@]} -gt 0 ]]; then
+    set_state "-" " " "${back[@]}"
+    echo "open again: $(aliases_of "${back[@]}")"
+  fi
+  restack_section "$sec"
+  load_rows "$sec"
+  for i in "${!row_url[@]}"; do
+    s=$(session_of "${row_url[i]}")
+    f=$work/pr/$s
+    if [[ -e $f ]]; then
+      render_preview "$f" "${row_alias[i]}" "$(stack_text "$i")" > "$work/preview/$s" 2>/dev/null || rm -f "$work/preview/$s"
+    fi
+  done
+}
+
+# Show the review tab of url $1, starting its session when it has none. The picker stays open in its own tab.
+review() {
+  local sid w
+  live=$(rex_live)
+  start_session "$1"
+  read -r sid w <<< "$(tab_of "$(session_of "$1")")"
+  [[ -z $w ]] || show_session "$sid" "$w" || warn "could not show the tab: is Remote Control on in the Rex settings?"
+}
+
+# The PR picker of section $1. Call it as a plain statement: in a condition set -e is off inside it.
+cmd_open() {
+  local sec=$1 key=${1%% *} url i s live ready out rc pick row idx ans names cn wid pane cursor_url="" cursor_rule=open
+
+  load_rows "$sec"
+  mkdir -p "$work/preview" "$work/pr"
+  sync_rows "${!row_url[@]}"
+
+  lines_to_list "$(section_urls "$sec" " ")"
+  # nothing open: the picker still opens, to undo or review again
+  if [[ ${#list[@]} -eq 0 && ${#row_url[@]} -eq 0 ]]; then
+    count_section "$sec" "$(parse_items)"
+    if ((n_total)); then
+      echo "$key: all done ($n_done/$n_total)"
+    else
+      echo "$key: nothing to review"
+    fi
+    return 0
+  fi
+
+  if [[ ${#list[@]} -gt 0 ]]; then
+    live=$(rex_live)
+    for url in "${list[@]}"; do
+      start_session "$url"
+    done
+    echo "loading in background: $(aliases_of "${list[@]}")"
+  fi
+
+  while true; do
+    load_rows "$sec"
+    live=$(rex_live)
+    # an open PR whose session ended (nvim quit) loads again in the background
+    for i in "${!row_url[@]}"; do
+      if [[ ${row_st[i]} == " " ]]; then
+        start_session "${row_url[i]}"
+      fi
+    done
+    picker_content "$sec" > "$work/rows"
+    rc=0
+    # every 2 seconds __tick shows the header and rows again when a session started, became ready or ended, or
+    # GitHub has news for a PR
+    out=$(tail -n +2 "$work/rows" | OCTO_SEC=$sec OCTO_WORK=$work fzf "${fzf_style[@]}" --delimiter=$'\037' \
+      --with-nth=3.. --border-label=" $sec " --header="$(head -1 "$work/rows")" \
+      --footer='⏎ review · ^d done/undo · ^o browser · ^r refresh · ^a refresh all · ^g claude · ^x close PR tabs · esc leave' \
+      --preview="{ cat {2} 2>/dev/null || $(printf '%q' "$self") __preview {1}; }; cat {2}.news 2>/dev/null" \
+      --preview-window='right,50%,wrap,border-left,<120(down,45%,wrap,border-top)' \
+      --expect=ctrl-d,ctrl-o,ctrl-r,ctrl-a,ctrl-g,ctrl-x,ctrl-q --track --id-nth=1 \
+      --bind "load:pos($(cursor_pos "$cursor_url" "$cursor_rule"))+unbind(load)" \
+      --bind "every(2):bg-transform:$(printf '%q' "$self") __tick 2> /dev/null") || rc=$?
+    # 1: accepted with nothing matching the filter, so stay; 130 is esc / ctrl-c
+    if [[ $rc -eq 1 ]]; then
+      continue
+    fi
+    [[ $rc -eq 0 ]] || break
+    pick=$(head -1 <<< "$out")
+    row=$(sed -n 2p <<< "$out")
+    url=${row%%$'\037'*}
+    [[ -n $url ]] || continue
+    # the shown rows follow the todo while the picker is open: load them as they are now, and skip a row that is gone
+    load_rows "$sec"
+    [[ $(row_index "$url") -ge 0 ]] || continue
+    cursor_url=$url cursor_rule=same
+    case $pick in
+      ctrl-d)
+        i=$(row_index "$url")
+        # a merged or closed PR stays as it is: opening the section follows GitHub for those
+        if [[ ${row_st[i]} == " " ]]; then
+          set_state " " x "$url"
+        elif [[ ${row_st[i]} == x ]]; then
+          set_state x " " "$url"
+        fi
+        ;;
+      ctrl-o)
+        open "$url" > /dev/null 2>&1 &
+        ;;
+      ctrl-q)
+        break
+        ;;
+      ctrl-g)
+        cn=$(claude_pick "$sec" "$rex_session") || continue
+        if [[ $cn == block:* ]]; then
+          # a Claude the user started: its pane, shown when it is in another tab than the picker's
+          wid=$(rex window ls -s "$rex_session" --json 2>/dev/null | jq -r --arg b "$cn" --arg p "${REX_BLOCK:-}" \
+            'first(.windows[] | select(any(.layers[].blocks[]; .block_id == $b))
+            | select(all(.layers[].blocks[]; .block_id != $p)) | .window_id) // empty' || true)
+          [[ -z $wid ]] || show_session "$rex_session" "$wid" || true
+          rex focus -s "$rex_session" "$cn" > /dev/null 2>&1 || warn "could not go to the Claude pane"
+        elif claude_pane "$sec" "$rex_session" "$cn"; then
+          rex focus -s "$rex_session" "$pane" > /dev/null 2>&1 || warn "could not go to the Claude pane"
+        fi
+        ;;
+      ctrl-r | ctrl-a)
+        # a fresh nvim on this PR, or on every open PR of the set: the sessions ended here start again in the loop
+        idx=("$(row_index "$url")")
+        if [[ $pick == ctrl-a ]]; then
+          read -r -p "restart every review session of $key? comment text not saved yet is lost [y/N] " ans || ans=""
+          [[ $ans == [yY]* ]] || continue
+          idx=("${!row_url[@]}")
+        fi
+        names=""
+        for i in "${idx[@]}"; do
+          names="$names ${row_alias[i]}"
+          if [[ ${row_st[i]} == " " ]]; then
+            kill_session "$(session_of "${row_url[i]}")" || true
+          fi
+        done
+        echo "refreshing:$names"
+        sync_rows "${idx[@]}"
+        ;;
+      ctrl-x)
+        for url in "${row_url[@]}"; do
+          s=$(session_of "$url")
+          if is_alive "$s" "$live"; then
+            kill_session "$s" || true
+          fi
+        done
+        count_section "$sec" "$(parse_items)"
+        echo "$key · $(progress_text) · PR tabs closed"
+        lines_to_list "$(section_urls "$sec" " ")"
+        if [[ ${#list[@]} -gt 0 ]]; then
+          echo "not done: $(aliases_of "${list[@]}") (the picker opens them again)"
+        fi
+        return 0
+        ;;
+      *)
+        review "$url"
+        ;;
+    esac
+  done
+
+  count_section "$sec" "$(parse_items)"
+  lines_to_list "$(section_urls "$sec" " ")"
+  if [[ ${#list[@]} -gt 0 ]]; then
+    echo "$key · $(progress_text) · open: $(aliases_of "${list[@]}")"
+  else
+    echo "$key · $(progress_text)"
+  fi
+}
+
+# The section whose Rex session this terminal is in, nothing outside one
+here_section() {
+  local label h
+  [[ -n ${REX_BLOCK:-} ]] || return 0
+  label=$({ rex window ls -s "$REX_BLOCK" --json 2>/dev/null || true; } | jq -r '.label // empty')
+  [[ $label == octo-* ]] || return 0
+  while IFS= read -r h; do
+    if [[ -n $h && $(rex_label "$h") == "$label" ]]; then
+      echo "$h"
+      return 0
+    fi
+  done <<< "$(headings)"
+}
+
+# Pick a section and review its PRs in its Rex session; the cursor starts on section $1 when given
+cmd_continue() {
+  local cursor=${1:-} h i k r secs=() all=() items live w w_all pos row rc key url new st open=() show_done=0 toggle note=""
+  # a given section with nothing left to review would be hidden: start with the done ones shown
+  if [[ -n $cursor ]]; then
+    count_section "$cursor" "$(parse_items)"
+    if [[ $n_total -le $n_done ]]; then
+      show_done=1
+    fi
+  fi
+  while true; do
+    secs=() all=() w=0 w_all=0 pos=0
+    items=$(parse_items)
+    live=$(rex_live)
+    while IFS= read -r h; do
+      [[ -n $h ]] || continue
+      all+=("$h")
+      if [[ ${#h} -gt $w_all ]]; then
+        w_all=${#h}
+      fi
+      count_section "$h" "$items"
+      # a section with nothing left to review is hidden until ^a shows it
+      if [[ $n_total -le $n_done && $show_done -eq 0 ]]; then
+        continue
+      fi
+      secs+=("$h")
+      if [[ $pos -eq 0 && $n_total -gt $n_done ]]; then
+        pos=${#secs[@]}
+      fi
+      if [[ ${#h} -gt $w ]]; then
+        w=${#h}
+      fi
+    done <<< "$(headings)"
+    if [[ ${#all[@]} -eq 0 ]]; then
+      echo "nothing to review"
+      return 0
+    fi
+    if [[ ! -t 0 || ! -t 1 ]]; then
+      die "not a terminal; run octo in a terminal to pick a section"
+    fi
+    # every section is done: show them this time rather than an empty picker
+    if [[ ${#secs[@]} -eq 0 ]]; then
+      secs=("${all[@]}") w=$w_all
+    fi
+    toggle='^a show done'
+    if ((show_done)); then
+      toggle='^a hide done'
+    fi
+
+    # the cursor starts on the given or last opened section, else on the first one with open PRs
+    if [[ $pos -eq 0 ]]; then
+      pos=1
+    fi
+    for i in "${!secs[@]}"; do
+      if [[ ${secs[i]} == "$cursor" ]]; then
+        pos=$((i + 1))
+        break
+      fi
+    done
+    rc=0
+    row=$(for h in "${secs[@]}"; do
+      count_section "$h" "$items" "$live"
+      k=${h%% *}
+      r=${h#"$k"}
+      if [[ $n_total -gt $n_done ]]; then
+        printf '%s\037%s%s%s%-*s  %s%s%s' "$h" "$c_cyan" "$k" "$c_reset" "$((w - ${#k}))" "$r" \
+          "$c_dim" "$(progress_text)" "$c_reset"
+      else
+        printf '%s\037%s%s%-*s  %s%s' "$h" "$c_dim" "$k" "$((w - ${#k}))" "$r" "$(progress_text)" "$c_reset"
+      fi
+      if ((n_live)); then
+        printf '  %s%d live%s' "$c_green" "$n_live" "$c_reset"
+      fi
+      echo
+    done | fzf "${fzf_style[@]}" --delimiter=$'\037' --with-nth=2.. --border-label=" octo review$note " \
+      --footer="enter open · ^d done · ^r rename · ^y copy links · ^x kill sessions · $toggle · esc leave" \
+      --expect=ctrl-x,ctrl-r,ctrl-d,ctrl-a,ctrl-y --bind "load:pos($pos)" \
+      --preview="$(printf '%q' "$self") __tree {1}" \
+      --preview-window='right,50%,wrap,border-left,<120(down,45%,wrap,border-top)') || rc=$?
+    # 1: accepted with nothing matching the filter, so stay; 130 is esc / ctrl-c
+    if [[ $rc -eq 1 ]]; then
+      continue
+    fi
+    note=""
+    [[ $rc -eq 0 ]] || return 0
+    key=${row%%$'\n'*}
+    row=${row#*$'\n'}
+    cursor=${row%%$'\037'*}
+    if [[ $key == ctrl-a ]]; then
+      show_done=$((1 - show_done))
+      continue
+    fi
+    if [[ $key == ctrl-y ]]; then
+      load_rows "$cursor"
+      if [[ ${#row_url[@]} -gt 0 ]]; then
+        printf '%s\n' "${row_url[@]}" | pbcopy
+      fi
+      note=" · copied ${#row_url[@]} links"
+      continue
+    fi
+    # ^x ends the section's Rex session (its picker, Claude and review tabs); ^d also marks its open PRs done, which
+    # hides the section
+    if [[ $key == ctrl-x || $key == ctrl-d ]]; then
+      open=()
+      while IFS=$'\037' read -r _ h st url _; do
+        [[ -n $url && $h == "$cursor" ]] || continue
+        if is_alive "$(session_of "$url")" "$live"; then
+          kill_session "$(session_of "$url")" || true
+        fi
+        if [[ $st == " " ]]; then
+          open+=("$url")
+        fi
+      done <<< "$items"
+      if [[ $key == ctrl-d && ${#open[@]} -gt 0 ]]; then
+        set_state " " x "${open[@]}"
+      fi
+      end_section "$cursor" > /dev/null
+      continue
+    fi
+    if [[ $key == ctrl-r ]]; then
+      # a refused name warns and asks again
+      while true; do
+        read -e -r -p "rename '$cursor' to (empty: cancel): " new || new=""
+        [[ $new == *[![:space:]]* ]] || break
+        if rename_section "$cursor" "$new"; then
+          cursor=$renamed
+          break
+        fi
+      done
+      continue
+    fi
+    enter_section "$cursor"
+    return 0
+  done
+}
+
+# The tree prefix of an item at depth $1: nothing at the root, else 2*($1-1) spaces and └
+tree_prefix() {
+  local pad
+  if (($1 > 0)); then
+    printf -v pad '%*s' $((2 * ($1 - 1))) ''
+    printf '%s└ ' "$pad"
+  fi
+}
+
+# Print section $1: its progress, then its items as a tree
+ls_section() {
+  local sec=$1 items live d h st url title w=0 a n mark suffix
+  items=$(parse_items)
+  live=$(rex_live)
+  count_section "$sec" "$items" "$live"
+  echo "$sec · $(progress_text)"
+  # printf pads by bytes and the prefix has a multibyte └, so the padding is done by hand
+  while IFS=$'\037' read -r d h _ url _; do
+    [[ -n $url && $h == "$sec" ]] || continue
+    a=$(alias_of "$url")
+    n=$((2 * d + ${#a}))
+    if [[ $n -gt $w ]]; then
+      w=$n
+    fi
+  done <<< "$items"
+  while IFS=$'\037' read -r d h st url title; do
+    [[ -n $url && $h == "$sec" ]] || continue
+    suffix=""
+    case $st in
+      x) mark="✓" ;;
+      -) mark="–" suffix="   (merged/closed)" ;;
+      *)
+        mark="·"
+        if is_alive "$(session_of "$url")" "$live"; then
+          suffix="   ● live"
+        fi
+        ;;
+    esac
+    a=$(alias_of "$url")
+    printf '  %s %s%s%*s %s%s\n' "$mark" "$(tree_prefix "$d")" "$a" $((w - 2 * d - ${#a})) "" "$title" "$suffix"
+  done <<< "$items"
+}
+
+cmd_ls() {
+  local items live sec h w=0
+  if [[ $# -gt 0 ]]; then
+    sec=$(find_section "$1")
+    ls_section "$sec"
+    return 0
+  fi
+
+  items=$(parse_items)
+  live=$(rex_live)
+  if [[ -z $(headings) ]]; then
+    echo "nothing to review"
+    return 0
+  fi
+  while IFS= read -r h; do
+    if [[ ${#h} -gt $w ]]; then
+      w=${#h}
+    fi
+  done <<< "$(headings)"
+  while IFS= read -r h; do
+    count_section "$h" "$items" "$live"
+    printf '%-*s    %s    %s live\n' "$w" "$h" "$(progress_text)" "$n_live"
+  done <<< "$(headings)"
+}
+
+# Restack section $1, or every section, and show the result
+cmd_restack() {
+  local sec h
+  if [[ $# -gt 0 ]]; then
+    sec=$(find_section "$1")
+    restack_section "$sec"
+    ls_section "$sec"
+    return 0
+  fi
+  lines_to_list "$(headings)"
+  for h in ${list[@]+"${list[@]}"}; do
+    restack_section "$h"
+    ls_section "$h"
+  done
+}
+
+# The url of the one item that matches ref $1
+resolve_ref() {
+  local ref=$1 want_url="" want_repo="" num="" sec st url title repo matches=() m
+  case $ref in
+    http://* | https://*) want_url=$(extract_pr_urls <<< "$ref") ;;
+    */*#*) want_url="https://github.com/${ref%%#*}/pull/${ref##*#}" ;;
+    *#*)
+      want_repo=$(tr '[:upper:]' '[:lower:]' <<< "${ref%%#*}")
+      num=${ref##*#}
+      ;;
+    *) num=$ref ;;
+  esac
+  if [[ -z $want_url && ! $num =~ ^[0-9]+$ ]]; then
+    die "not a PR ref: $ref"
+  fi
+  while IFS=$'\037' read -r _ sec st url title; do
+    [[ -n $url ]] || continue
+    if [[ -n $want_url ]]; then
+      [[ $url == "$want_url" ]] || continue
+    else
+      [[ ${url##*/} == "$num" ]] || continue
+      if [[ -n $want_repo ]]; then
+        repo=${url#https://github.com/*/}
+        repo=$(tr '[:upper:]' '[:lower:]' <<< "${repo%%/*}")
+        if [[ $repo != "$want_repo" && $(alias_of "$url") != "$want_repo#$num" ]]; then
+          continue
+        fi
+      fi
+    fi
+    matches+=("$url"$'\037'"$(alias_of "$url") [$st] $title${sec:+ (${sec%% *})}")
+  done <<< "$(parse_items)"
+  if [[ ${#matches[@]} -eq 1 ]]; then
+    echo "${matches[0]%%$'\037'*}"
+    return
+  fi
+  if [[ ${#matches[@]} -eq 0 ]]; then
+    die "no PR in the todo matches $ref ($todo)"
+  fi
+  warn "$ref matches several PRs:"
+  for m in "${matches[@]}"; do
+    echo "  ${m#*$'\037'}" >&2
+  done
+  exit 1
+}
+
+# cmd_mark <done|undo> <ref>...
+cmd_mark() {
+  local verb=$1 ref url urls=() sec st u
+  shift
+  [[ $# -gt 0 ]] || die "usage: octo $verb <ref>..."
+  for ref in "$@"; do
+    url=$(resolve_ref "$ref")
+    urls+=("$url")
+  done
+  for url in "${urls[@]}"; do
+    if [[ $verb == "done" ]]; then
+      set_state " x-" x "$url"
+    else
+      set_state x " " "$url"
+    fi
+    while IFS=$'\037' read -r _ sec st u _; do
+      if [[ $u == "$url" ]]; then
+        break
+      fi
+    done <<< "$(parse_items)"
+    if [[ $verb == undo && $u == "$url" && $st == "-" ]]; then
+      warn "$(alias_of "$url") is merged or closed; its mark follows GitHub when the section opens"
+      continue
+    fi
+    if [[ -n $sec ]]; then
+      count_section "$sec" "$(parse_items)"
+      echo "$verb: $(alias_of "$url") (${sec%% *} $n_done/$n_total)"
+    else
+      echo "$verb: $(alias_of "$url")"
+    fi
+  done
+}
+
+# rename_section <heading> <new name>: rewrite the heading and set renamed. Refused when the new name is empty
+# or its first word already names another section, since sections are looked up by their first word.
+rename_section() {
+  local old=$1 new=$2 other tmp
+  new=${new#"${new%%[![:space:]]*}"}
+  new=${new%"${new##*[![:space:]]}"}
+  if [[ -z $new ]]; then
+    warn "rename: the new name is empty"
+    return 1
+  fi
+  other=$(heading_by_word "$new")
+  if [[ -n $other && $other != "$old" ]]; then
+    warn "rename: '${new%% *}' already names the section '$other'"
+    return 1
+  fi
+  # callers test the result, so set -e is off in here: never move a half-written file over the todo
+  tmp=$(new_tmp) &&
+    OLD="## $old" NEW="## $new" awk '$0 == ENVIRON["OLD"] { $0 = ENVIRON["NEW"] } { print }' "$todo" > "$tmp" &&
+    mv -f "$tmp" "$todo" || {
+    warn "rename: could not rewrite $todo"
+    return 1
+  }
+  renamed=$new
+}
+
+cmd_kill() {
+  local live sec url s sid label here="" own="" names=() killed="" ended=""
+  live=$(rex_live)
+  if [[ $# -gt 0 ]]; then
+    sec=$(find_section "$1")
+    while IFS=$'\037' read -r _ s _ url _; do
+      if [[ -n $url && $s == "$sec" ]]; then
+        names+=("$(session_of "$url")")
+      fi
+    done <<< "$(parse_items)"
+  else
+    lines_to_list "$live"
+    for s in ${list[@]+"${list[@]}"}; do
+      if [[ $s == octo-* ]]; then
+        names+=("$s")
+      fi
+    done
+  fi
+  for s in ${names[@]+"${names[@]}"}; do
+    if is_alive "$s" "$live" && ! is_alive "$s" "$killed"; then
+      kill_session "$s" || warn "could not kill $s"
+      killed="$killed"$'\n'"$s"
+    fi
+  done
+  if [[ -n $killed ]]; then
+    echo "killed:${killed//$'\n'/ }"
+  fi
+  # then the Rex session of the section, or of every section, with its picker and Claude
+  if [[ $# -gt 0 ]]; then
+    ended=$(end_section "$sec")
+  else
+    # the session octo runs in goes last: ending it ends octo
+    if [[ -n ${REX_BLOCK:-} ]]; then
+      here=$({ rex window ls -s "$REX_BLOCK" --json 2>/dev/null || true; } | jq -r '.session_id // empty')
+    fi
+    while read -r sid label; do
+      [[ -n $sid ]] || continue
+      if [[ $sid == "$here" ]]; then
+        own=$sid
+      else
+        rex kill "$sid" > /dev/null 2>&1 || true
+      fi
+      ended="$ended $label"
+    done <<< "$({ rex ls --json 2>/dev/null || true; } |
+      jq -r '.sessions[] | select(.label // "" | startswith("octo-")) | "\(.session_id) \(.label)"')"
+    ended=${ended# }
+  fi
+  if [[ -n $ended ]]; then
+    echo "ended: $ended"
+  elif [[ -z $killed ]]; then
+    echo "no live review sessions"
+  fi
+  [[ -z $own ]] || rex kill "$own" > /dev/null 2>&1 || true
+}
+
+name=""
+args=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -n)
+      if [[ $# -lt 2 ]]; then
+        usage
+        exit 1
+      fi
+      name=$2
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+
+# This machine's own versions of the functions above (detect_section, claude_for, claude_guard), when it has any
+local_config=${XDG_CONFIG_HOME:-$HOME/.config}/octo/local.bash
+if [[ -f $local_config ]]; then
+  # shellcheck source=/dev/null
+  . "$local_config"
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+case ${1:-} in
+  add)
+    shift
+    if [[ $# -gt 0 ]]; then
+      text=$(printf '%s\n' "$@")
+    elif [[ ! -t 0 ]]; then
+      text=$(cat)
+    else
+      die "add: pass PR URLs or pipe text with them"
+    fi
+    read_urls "$text"
+    add_urls "${urls[@]}"
     ;;
-  pull|pulls)
-    normalized_kind="pull"
+  open)
+    [[ $# -eq 2 ]] || die "usage: octo open <section>"
+    section=$(find_section "$2")
+    enter_section "$section"
     ;;
-  discussions)
-    normalized_kind="discussions"
+  ls)
+    shift
+    cmd_ls "$@"
+    ;;
+  urls)
+    [[ $# -eq 2 ]] || die "usage: octo urls <section>"
+    section=$(find_section "$2")
+    load_rows "$section"
+    if [[ ${#row_url[@]} -gt 0 ]]; then
+      printf '%s\n' "${row_url[@]}"
+    fi
+    ;;
+  restack)
+    shift
+    cmd_restack "$@"
+    ;;
+  done | undo)
+    cmd_mark "$@"
+    ;;
+  edit)
+    rm -rf "$work"
+    mkdir -p "$(dirname "$todo")"
+    # shellcheck disable=SC2086 # EDITOR may carry arguments
+    exec ${EDITOR:-nvim} "$todo"
+    ;;
+  kill)
+    shift
+    cmd_kill "$@"
+    ;;
+  claude)
+    [[ $# -eq 2 ]] || die "usage: octo claude <section>"
+    section=$(find_section "$2")
+    sid=$(section_session "$section")
+    [[ -n $sid ]] || die "${section%% *} is not open: run octo open ${section%% *} first"
+    claude_pane "$section" "$sid"
+    # shown when a user called; an agent (no terminal on stdout) only gets the line
+    if [[ -t 1 ]]; then
+      rex focus -s "$sid" "$pane" > /dev/null 2>&1 || true
+      show_session "$sid" "$wid" || true
+    fi
+    echo "claude pane in the picker tab of $(rex_label "$section") ($sid $pane)"
+    ;;
+  news)
+    [[ $# -eq 2 ]] || die "usage: octo news <section>"
+    section=$(find_section "$2")
+    cmd_news "$section"
+    ;;
+  refresh)
+    shift
+    cmd_refresh "$@"
+    ;;
+  rename)
+    [[ $# -ge 3 ]] || die "usage: octo rename <section> <new name>"
+    section=$(find_section "$2")
+    shift 2
+    rename_section "$section" "$*" || exit 1
+    echo "renamed: $section -> $renamed"
+    ;;
+  __preview)
+    # the picker's fallback when the prefetched preview is missing
+    if gh pr view "$2" --json "$preview_fields" > "$work/preview.json" 2>/dev/null; then
+      stack=""
+      while IFS=$'\037' read -r _ sec _ u _; do
+        if [[ $u == "$2" ]]; then
+          load_rows "$sec"
+          stack=$(stack_text "$(row_index "$2")")
+          break
+        fi
+      done <<< "$(parse_items)"
+      render_preview "$work/preview.json" "$(alias_of "$2")" "$stack"
+    else
+      echo "could not load $2"
+    fi
+    ;;
+  __tick)
+    # the PR picker's timer: every 3 minutes ask GitHub for news, and when the header or rows of its section
+    # changed, tell fzf to show the new ones
+    if [[ -z $(find "$OCTO_WORK/polled" -mmin -3 2> /dev/null) ]]; then
+      touch "$OCTO_WORK/polled"
+      poll_news
+    fi
+    picker_content "$OCTO_SEC" > "$work/rows"
+    if ! cmp -s "$work/rows" "$OCTO_WORK/rows"; then
+      mv -f "$work/rows" "$OCTO_WORK/rows"
+      echo "change-header($(head -1 "$OCTO_WORK/rows"))+reload-sync(tail -n +2 $(printf '%q' "$OCTO_WORK/rows"))"
+    fi
+    ;;
+  __tree)
+    ls_section "$2"
+    ;;
+  __open)
+    # the PR picker of section $2, in the picker tab of its Rex session (see enter_section)
+    rex_session=$(rex whoami --json | jq -r '.session_id // empty')
+    [[ -n $rex_session ]] || die "__open runs in a tab of Rex"
+    # the label tells the picker's pane from the others in its tab (see enter_section and claude_pane)
+    rex block rename "$REX_BLOCK" picker > /dev/null 2>&1 || true
+    trap 'leave_session; rm -rf "$work"' EXIT
+    # Leaving the picker leaves its pane open, waiting for enter to open the picker again: its tab and the section's
+    # Rex session stay as they are, and the pane closes when the user closes it (q leaves a shell in it). A picker
+    # that fails waits too, and so does ctrl-c: the trap keeps it from ending this script (the picker's subshell has it
+    # reset).
+    trap : INT
+    while true; do
+      set +e
+      (
+        set -e
+        cmd_open "$2"
+      )
+      rc=$?
+      set -e
+      [[ $rc -eq 0 ]] || warn "the picker stopped (exit $rc)"
+      printf '%s\n' "${c_dim}picker closed · ⏎ open it again · q shell${c_reset}"
+      key=x
+      while [[ -n $key ]]; do
+        rc=0
+        IFS= read -r -s -n 1 key || rc=$?
+        # end of input: the terminal is gone
+        [[ $rc -ne 1 ]] || exit 0
+        # q: the pane is a shell: the one octo was typed in (see enter_section), else a login shell in octo's place.
+        # The pane stays, so leave_session doesn't run.
+        if [[ $rc -eq 0 && $key == q ]]; then
+          drop_pane "$rex_session" "$REX_BLOCK"
+          rm -rf "$work"
+          trap - EXIT
+          [[ -z ${OCTO_IN_SHELL:-} ]] || exit 0
+          exec "${SHELL:-/bin/zsh}" -l
+        fi
+        # ctrl-c, or a key other than enter: wait on
+        [[ $rc -eq 0 ]] || key=x
+      done
+    done
+    ;;
+  __nav)
+    # ]r / [r in a review tab: show the tab of the next (or with prev, the previous) open PR of its section that
+    # has one. picker: show the picker tab, when there is one
+    sid="" w=""
+    if [[ $2 == picker ]]; then
+      # of the Rex session this review tab is in
+      read -r sid w <<< "$({ rex window ls -s "$REX_BLOCK" --json 2>/dev/null || true; } |
+        jq -r 'first(.session_id as $s | .windows[] | select(.label == "picker") | "\($s) \(.window_id)") // empty')"
+    else
+      section=""
+      while IFS=$'\037' read -r _ sec _ u _; do
+        if [[ $u == "$OCTO_SESSION_PR" ]]; then
+          section=$sec
+          break
+        fi
+      done <<< "$(parse_items)"
+      load_rows "$section"
+      live=$(rex_live)
+      step=1
+      if [[ $2 == prev ]]; then
+        step=-1
+      fi
+      j=$(step_from "$OCTO_SESSION_PR" "$step")
+      if [[ -n $j ]]; then
+        read -r sid w <<< "$(tab_of "$(session_of "${row_url[j]}")")"
+      fi
+    fi
+    [[ -z $w ]] || show_session "$sid" "$w" || true
+    ;;
+  "")
+    if [[ -t 0 ]]; then
+      section=$(here_section)
+      if [[ -n $section ]]; then
+        enter_section "$section"
+      else
+        cmd_continue
+      fi
+      exit 0
+    fi
+    text=$(cat)
+    # stdin held the text; the sections picker needs the terminal
+    if [[ -t 1 ]] && (: < /dev/tty) 2>/dev/null; then
+      exec < /dev/tty
+    fi
+    read_urls "$text"
+    add_urls "${urls[@]}"
+    [[ -n $target ]] || die "no PR could be added"
+    ls_section "$target"
+    cmd_continue "$target"
     ;;
   *)
-    octo_error
-    exit 1
+    if [[ ! $1 =~ $gh_re ]]; then
+      usage
+      exit 1
+    fi
+    read_urls "$(printf '%s\n' "$@")"
+    add_urls "${urls[@]}"
+    [[ -n $target ]] || die "no PR could be added"
+    ls_section "$target"
+    cmd_continue "$target"
     ;;
 esac
-
-normalized_url="https://github.com/$owner/$repo/$normalized_kind/$number"
-
-exec nvim -n -c "Octo $normalized_url"

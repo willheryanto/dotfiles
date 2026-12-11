@@ -35,18 +35,19 @@ autocmd("LspAttach", {
       end
     end
 
-    map("n", "gd", function()
-      if not ts_fts[vim.bo.filetype] then
-        return fzf.lsp_definitions()
-      end
-      vim.lsp.buf.definition({ on_list = ts_definition_on_list })
-    end, "Go to definition")
     map("n", "gD", fzf.lsp_declarations, "Go to declaration")
     map("n", "gR", fzf.lsp_references, "Show references") -- Changed to gR
     map("n", "gri", fzf.lsp_implementations, "Go to implementation")
     map("n", "gy", fzf.lsp_typedefs, "Go to type definition")
-    -- Octo review diffs keep K and gK for Claude explain; an LSP attaching later must not take them back
+    -- Octo review diffs keep K and gK for Claude explain and gd for the PR-head worktree; an LSP attaching
+    -- later must not take them back
     if not vim.b[event.buf].octo_diff_props then
+      map("n", "gd", function()
+        if not ts_fts[vim.bo.filetype] then
+          return fzf.lsp_definitions()
+        end
+        vim.lsp.buf.definition({ on_list = ts_definition_on_list })
+      end, "Go to definition")
       map("n", "K", vim.lsp.buf.hover, "Hover documentation")
       map("n", "gK", vim.lsp.buf.signature_help, "Signature help")
     end

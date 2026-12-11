@@ -136,6 +136,99 @@ return {
       end)
     end
 
+    -- review todo keys of the `octo` script, on PR, review diff and file panel buffers
+    local function set_todo_keys(bufnr)
+      vim.keymap.set("n", "]r", function()
+        require("config.octo_todo").nav("next")
+      end, {
+        buffer = bufnr,
+        silent = true,
+        desc = "Next PR in review todo",
+      })
+
+      vim.keymap.set("n", "[r", function()
+        require("config.octo_todo").nav("prev")
+      end, {
+        buffer = bufnr,
+        silent = true,
+        desc = "Previous PR in review todo",
+      })
+
+      vim.keymap.set("n", "<localleader>vx", function()
+        require("config.octo_todo").done()
+      end, {
+        buffer = bufnr,
+        silent = true,
+        desc = "Mark PR done in review todo",
+      })
+    end
+
+    -- ]s / [s inside a review tab, where octo's own stack jump has no PR buffer to go by: the neighbour layer's
+    -- review tab if it is open, else its PR buffer in a new tab
+    local function review_stack_neighbor(offset)
+      local reviews = require("octo.reviews")
+      local utils = require("octo.utils")
+      local review = reviews.get_current_review()
+      local pr = review and review.pull_request
+      local buffer = pr and pr.bufnr and _G.octo_buffers[pr.bufnr]
+      -- a review started from the current branch has no PR buffer, which is where octo keeps the stack
+      if not (buffer and buffer.number == pr.number and buffer:isPullRequest()) then
+        utils.info("No PR buffer for this review to read its stack from")
+        return
+      end
+      local entry = buffer:pullRequest().stackEntry
+      if type(entry) ~= "table" or utils.is_blank(entry.stack) then
+        utils.info("PR is not part of a stack")
+        return
+      end
+      local target = vim.iter(entry.stack.entries.nodes):find(function(e)
+        return e.position == entry.position + offset
+      end)
+      -- already at that end of the stack: do nothing
+      if not target then
+        return
+      end
+      if utils.is_blank(target.pullRequest) then
+        utils.info("The stacked PR at position " .. target.position .. " is not accessible")
+        return
+      end
+      local number = target.pullRequest.number
+      for tab, other in pairs(reviews.reviews) do
+        local handle = tonumber(tab)
+        -- octo can keep the review of a closed tab
+        if other.pull_request.repo == pr.repo and other.pull_request.number == number and vim.api.nvim_tabpage_is_valid(handle) then
+          vim.api.nvim_set_current_tabpage(handle)
+          return
+        end
+      end
+      vim.cmd("tabedit " .. utils.get_pull_request_uri(number, pr.repo))
+    end
+
+    local function set_review_stack_keys(bufnr)
+      vim.keymap.set("n", "]s", function()
+        review_stack_neighbor(1)
+      end, {
+        buffer = bufnr,
+        silent = true,
+        desc = "Review of the next PR up the stack",
+      })
+
+      vim.keymap.set("n", "[s", function()
+        review_stack_neighbor(-1)
+      end, {
+        buffer = bufnr,
+        silent = true,
+        desc = "Review of the next PR down the stack",
+      })
+    end
+
+    vim.api.nvim_create_autocmd("FileType", {
+      pattern = "octo_panel",
+      callback = function(args)
+        set_todo_keys(args.buf)
+      end,
+    })
+
     -- Octo buffers fill in after :edit, so a stale swap file shows up as E325 mid-render
     -- instead of going through SwapExists. GitHub holds the content, so skip swap files.
     vim.api.nvim_create_autocmd("BufNew", {
@@ -224,6 +317,34 @@ return {
             silent = true,
             desc = "Claude: previous explained lines",
           })
+          set_review_stack_keys(args.buf)
+
+          -- gd on the RIGHT side asks the LSP of the PR-head worktree; the one on this buffer has no project
+          if require("octo.utils").get_split_and_path(args.buf) == "RIGHT" then
+            vim.keymap.set("n", "gd", function()
+              local _, path = require("octo.utils").get_split_and_path(args.buf)
+              local review = require("octo.reviews").get_current_review()
+              local pr = review and review.pull_request
+              if not pr then
+                return
+              end
+              -- the worktree is at the PR head; a single commit's diff shows other text
+              if review:get_level() ~= "PR" then
+                vim.notify("gd works on the whole PR's diff, not on a single commit", vim.log.levels.WARN)
+                return
+              end
+              require("config.review_worktree").definition({
+                repo = pr.repo,
+                pr = pr.number,
+                sha = pr.right.commit,
+                path = path,
+              })
+            end, {
+              buffer = args.buf,
+              silent = true,
+              desc = "Go to definition (PR head worktree)",
+            })
+          end
         end
 
         vim.keymap.set("n", "<localleader>ka", function()
@@ -258,8 +379,23 @@ return {
           desc = "Claude: cancel running and queued",
         })
 
+        set_todo_keys(args.buf)
+
         local uri = require("octo.uri").parse(vim.api.nvim_buf_get_name(args.buf))
         if uri and uri.kind == "pull" then
+          -- a session started by `octo` opens straight into the review of its PR, once per nvim
+          local pr_url = "https://github.com/" .. uri.repo .. "/pull/" .. uri.id
+          if vim.env.OCTO_SESSION_PR == pr_url and not vim.g.octo_review_started then
+            when_octo_pr_ready(args.buf, function()
+              -- an earlier BufEnter's wait may have started it meanwhile
+              if vim.g.octo_review_started then
+                return
+              end
+              vim.g.octo_review_started = true
+              require("octo.reviews").start_or_resume_review()
+            end)
+          end
+
           vim.keymap.set("n", "<localleader>vs", function()
             when_octo_pr_ready(args.buf, function()
               require("octo.reviews").start_review()
@@ -304,6 +440,31 @@ return {
             desc = "PR checks",
           })
         end
+      end,
+    })
+
+    -- the Claude pane's chat and review get the same keys: there the shown view's key hides the pane, the
+    -- other one switches to its view
+    vim.api.nvim_create_autocmd("User", {
+      pattern = "OctoClaudeView",
+      callback = function(ev)
+        vim.keymap.set("n", "<localleader>ka", function()
+          require("octo-claude").assess()
+        end, {
+          buffer = ev.data.buf,
+          silent = true,
+          desc = "Claude: review PR",
+        })
+
+        vim.keymap.set("n", "<localleader>kc", function()
+          require("octo-claude").chat()
+        end, {
+          buffer = ev.data.buf,
+          silent = true,
+          desc = "Claude: chat about PR",
+        })
+
+        set_review_stack_keys(ev.data.buf)
       end,
     })
   end,
