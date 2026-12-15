@@ -122,6 +122,10 @@ autocmd("FileType", {
   group = augroup("markdown_ui", { clear = true }),
   pattern = "markdown",
   callback = function(event)
+    -- Wrap prose; tables are read in VisiData (<leader>mv)
+    vim.opt_local.wrap = true
+    vim.opt_local.breakindent = true
+
     local file = vim.api.nvim_buf_get_name(event.buf)
     local real = vim.uv.fs_realpath(file) or file
     local path = vim.fs.normalize(real)
