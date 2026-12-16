@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Vimium-style hints drawn directly on the focused cmux or Rex tab: type a label to copy the URL, UUID, path, ticket
+"""Vimium-style hints drawn directly on the focused Rex pane: type a label to copy the URL, UUID, path, ticket
 key, ARN, pod name or Claude Code inline code under it.
 
-skhd drives it (see `cmux-hints skhd`):
-  show      label every URL/UUID/path on the focused tab and enter the skhd `cmuxhints` mode
+Rex's cmd+shift+x binding runs `show BLOCK SESSION`; skhd drives the rest (see `term-hints skhd`):
+  show      label every URL/UUID/path on the focused pane and enter the skhd `termhints` mode
   toggle    the hotkey inside the mode: remove the labels, or draw them if none are up
   key K     handle one typed label character
   exit      remove the labels and leave the mode (Esc)
@@ -13,27 +13,25 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 import unicodedata
 
-CMUX = "/Applications/cmux.app/Contents/Resources/bin/cmux"
 REX = os.path.expanduser("~/.local/bin/rex")
 SKHD = "/opt/homebrew/bin/skhd"
 SELF = os.path.abspath(__file__)
-STATE = os.path.expanduser("~/.cache/cmux-hints/state.json")
+STATE = os.path.expanduser("~/.cache/term-hints/state.json")
 HOTKEY = "cmd + shift - x"
 ENTER_MODE_KEY = "cmd + alt + ctrl + shift - f13"
 EXIT_MODE_KEY = "cmd + alt + ctrl + shift - f14"
-# Ghostty binds this to `write_screen_file:copy,vt`, which dumps the screen with its colours.
-DUMP_KEY = "cmd + alt + ctrl + shift - f15"
 TIMEOUT_SECONDS = 10
 ALPHABET = "asdfjklghqwertyuiopzxcvbnm"
 URL_CHARS = r"[\w\-.~:/?#\[\]@!$&'*+,;=%]"
 LINE_SUFFIX = r"(?::\d+(?::\d+)?(?:-\d+)?)?"  # keeps file:42, file:42:7 and file:76-78
 JIRA_PROJECTS = "PO|FX|SEC|PAY"
+FILE_EXTS = ("sql|csv|tsv|json|jsonl|yaml|yml|toml|ini|conf|md|txt|log|py|go|rs|ts|tsx|js|jsx|lua|sh|fish|zsh|"
+             "html|css|xml|proto|tf|lock|ipynb|parquet|pdf|png|jpg|svg|diff|patch|gz|zip")
 # Claude Code (dark theme) draws inline code and plain code blocks in this colour; each such run gets a label.
 CODE_SGR = "\x1b[38;2;177;185;249m"
 PATTERNS = [
@@ -45,6 +43,8 @@ PATTERNS = [
     # (src/main.go), so prose like and/or or TCP/IP stays unlabelled.
     re.compile(r"(?<![\w/.:~@%+-])(?:\.[\w.+@%-]*/[\w.+@%/-]*[\w+@%-]/?"
                r"|[\w+@%-][\w.+@%-]*(?:/[\w.+@%-]+)*/[\w+@%-][\w.+@%-]*\.[A-Za-z]\w*)" + LINE_SUFFIX),
+    # Bare file names (< query.sql, CLAUDE.md); only known extensions, so os.path, example.com or e.g stay unlabelled.
+    re.compile(r"(?<![\w/.:~@%+-])[\w+@%-][\w.+@%-]*\.(?:" + FILE_EXTS + r")" + LINE_SUFFIX + r"(?![\w/@%+-]|\.\w)"),
     re.compile(r"(?<![\w/.-])(?:" + JIRA_PROJECTS + r")-\d+\b"),
     re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d*:[\w/:.+=@-]*[\w+=@-]"),
     # Kubernetes pod names: <name>-<replicaset or job hash>-<5-char suffix>.
@@ -54,11 +54,8 @@ URL_CONT = re.compile(r"^\s*(" + URL_CHARS + r"+)")
 HINT_STYLE = "\x1b[1;38;2;0;0;0;48;2;255;196;0m"
 SGR = re.compile(r"\x1b\[[0-9;:]*m")
 CUF = re.compile(r"\x1b\[\d*C")
+ECH = re.compile(r"\x1b\[\d*X")
 OSC = re.compile(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)")
-
-
-def cmux(*args):
-    return subprocess.run([CMUX, *args], capture_output=True, text=True, check=True).stdout
 
 
 def rex(*args):
@@ -163,20 +160,6 @@ def save_state(f, state):
     f.flush()
 
 
-def focused_surface():
-    # Bare `identify` can keep reporting the old window after a window switch; `current-window` follows the key window.
-    return json.loads(cmux("identify", "--window", cmux("current-window").strip()))["focused"]
-
-
-def focused_target():
-    focused = focused_surface()
-    if focused.get("surface_type") != "terminal":
-        return None
-    ws, surface = focused["workspace_ref"], focused["surface_ref"]
-    m = re.search(re.escape(surface) + r"\b.*?tty=(ttys\d+)", cmux("tree", "--workspace", ws))
-    return (ws, surface, "/dev/" + m.group(1)) if m else None
-
-
 def rex_app_session():
     """The first session the macOS app has open (Rex doesn't say which one is frontmost), or None."""
     try:
@@ -217,16 +200,28 @@ def rex_target(block=None, session=None):
 
 def rex_screen(block):
     """(lines, styled, columns) of the block's visible screen, or None if rex fails. The capture starts with the
-    scrollback and is never trimmed, so its last `rows` rows are the screen."""
+    scrollback and is never trimmed, so the lines that fill its last `rows` rows are the screen. --unwrap joins
+    soft-wrapped rows into one line, so a wrapped path is matched whole."""
     try:
         size = json.loads(rex("block", "call", "-b", block, "size"))
         cols, rows = size["columns"], size["rows"]
-        vt = OSC.sub("", rex("capture", "-b", block, "--format", "vt"))
+        vt = OSC.sub("", rex("capture", "-b", block, "--format", "vt", "--unwrap"))
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
         return None
     # Rows end in \r\n; a bare \n at the very end is the one capture adds when the last row has content.
     vt_rows = (vt[:-1] if vt.endswith("\n") and not vt.endswith("\r\n") else vt).split("\r\n")
-    styled = styled_rows(vt_rows[max(0, len(vt_rows) - rows):])
+    styled, used = [], 0
+    while vt_rows and used < rows:
+        row = styled_rows([vt_rows.pop()])[0]
+        used += max(1, -(-cells("".join(c for _, c in row)) // cols))
+        styled.insert(0, row)
+    # The top line may start in the scrollback: drop the cells of its rows above the screen. A wide character that
+    # doesn't fit in what's left wrapped to the first visible row, so keep it.
+    cut, drop = 0, max(0, used - rows) * cols
+    while drop > 0 and cut < len(styled[0]) and cells(styled[0][cut][1]) <= drop:
+        drop -= cells(styled[0][cut][1])
+        cut += 1
+    styled[0] = styled[0][cut:]
     return ["".join(c for _, c in row) for row in styled], styled, cols
 
 
@@ -235,7 +230,7 @@ def styled_rows(rows):
     screen = []
     for line in rows:
         state, chars = "", []
-        tokens = re.split(r"(\x1b\[[0-9;:]*[mC])", line)
+        tokens = re.split(r"(\x1b\[[0-9;:]*[mCX])", line)
         for i, token in enumerate(tokens):
             if SGR.fullmatch(token):
                 state = "" if token in ("\x1b[0m", "\x1b[m") else state + token
@@ -243,30 +238,10 @@ def styled_rows(rows):
                 # Rex's capture steps over blank cells. A gap with text right after it is a space inside the current
                 # run (`git status`); one before a style change or the row end is unstyled padding.
                 chars += [(state if tokens[i + 1] else "", " ")] * int(token[2:-1] or 1)
-            else:
+            elif not ECH.fullmatch(token):  # an erase (nvim's blank cells) is followed by the spaces it clears
                 chars += [(state, c) for c in token]
         screen.append(chars)
     return screen
-
-
-def styled_screen():
-    """The focused screen's lines as [(sgr_state, char), ...] per line, or None if Ghostty doesn't answer.
-    Ghostty only reports the dump through the clipboard, so the user's text clipboard is put back."""
-    saved = subprocess.run(["pbpaste"], capture_output=True).stdout
-    subprocess.run([SKHD, "-k", DUMP_KEY])
-    path, deadline = "", time.time() + 0.4
-    while time.time() < deadline and not (path.endswith("/screen.txt") and path.encode() != saved
-                                          and os.path.isfile(path)):
-        time.sleep(0.01)
-        path = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout
-    subprocess.run(["pbcopy"], input=saved)
-    # Without a fresh dump path, `path` is whatever the user had copied: never treat it as the dump (it gets rmtree'd).
-    if not (path.endswith("/screen.txt") and path.encode() != saved and os.path.isfile(path)):
-        return None
-    with open(path, encoding="utf-8", errors="replace") as f:
-        dump = OSC.sub("", f.read())
-    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-    return styled_rows(dump.replace("\r\n", "\n").split("\n"))
 
 
 def original_cells(styled, row, start, length, plain):
@@ -277,30 +252,25 @@ def original_cells(styled, row, start, length, plain):
     return "".join(f"\x1b[0m{state}{c}" for state, c in line[start:start + length])
 
 
-def show(app="cmux", block=None, session=None):
-    target = rex_target(block, session) if app == "rex" else focused_target()
+def show(block=None, session=None):
+    target = rex_target(block, session)
     if not target:
         return
-    ws, surface, tty = target
+    session, block, tty = target
     with locked_state() as f:
         if load_state(f):
             return
-        if app == "rex":
-            screen = rex_screen(surface)
-            if not screen:
-                return
-            lines, styled, cols = screen
-        else:
-            lines = cmux("read-screen", "--workspace", ws, "--surface", surface).split("\n")
-            cols = int(subprocess.run(["stty", "-f", tty, "size"], capture_output=True, text=True).stdout.split()[1])
-            styled = styled_screen()
+        screen = rex_screen(block)
+        if not screen:
+            return
+        lines, styled, cols = screen
         hits = find_hits(lines, cols) + code_hits(lines, styled, cols)
         # One hit per start cell (the longest text wins), in screen order so the bottom-most get the shortest labels.
         hits = sorted({(r, c): (r, c, t) for r, c, t in sorted(hits, key=lambda h: len(h[2]))}.values())
         labels = make_labels(list(dict.fromkeys(text for _, _, text in reversed(hits))))
         if not labels:
             return
-        # read-screen joins soft-wrapped rows, so map each logical line back to its first screen row.
+        # The capture joins soft-wrapped rows, so map each logical line back to its first screen row.
         first_row, r = [], 0
         for line in lines:
             first_row.append(r)
@@ -311,21 +281,20 @@ def show(app="cmux", block=None, session=None):
             marks.append({"row": first_row[row] + offset // cols, "col": offset % cols, "label": label, "text": text,
                           "orig": original_cells(styled, row, start, len(label), lines[row][start:start + len(label)])})
         token = os.urandom(4).hex()
-        save_state(f, {"token": token, "app": app, "tty": tty, "ws": ws, "surface": surface, "marks": marks,
-                       "typed": ""})
+        save_state(f, {"token": token, "tty": tty, "session": session, "block": block, "marks": marks, "typed": ""})
         write_tty(tty, paint([(m["row"], m["col"], m["label"], HINT_STYLE) for m in marks]))
     subprocess.run([SKHD, "-k", ENTER_MODE_KEY])
     subprocess.Popen([sys.executable, SELF, "watchdog", token], start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def toggle(app="cmux"):
+def toggle():
     with locked_state() as f:
         showing = load_state(f) is not None
     if showing:
         exit_mode()
     else:
-        show(app)
+        show()
 
 
 def key(ch):
@@ -360,7 +329,7 @@ def restore():
 
 
 def watchdog(token):
-    # Keep the mode tied to the labelled tab: leave it on timeout or as soon as cmux focus moves elsewhere.
+    # Keep the mode tied to the labelled pane: leave it on timeout or as soon as Rex focus moves elsewhere.
     deadline = time.time() + TIMEOUT_SECONDS
     while time.time() < deadline:
         time.sleep(0.25)
@@ -368,34 +337,26 @@ def watchdog(token):
             state = load_state(f)
         if not state or state["token"] != token:
             return
-        if state.get("app") == "rex":
-            focus = rex_focus(state["ws"]) or state["surface"]  # rex not answering is not a focus change
-        else:
-            focus = focused_surface().get("surface_ref")
-        if focus != state["surface"]:
+        if (rex_focus(state["session"]) or state["block"]) != state["block"]:  # rex not answering is no focus change
             break
     exit_mode()
 
 
 def skhd_config():
-    def app_only(keysym, command, rex_command=None):
-        rex_command = rex_command or command
-        return [f"cmuxhints < {keysym} [", f'    "cmux" : {SELF} {command}', f'    "Rex" : {SELF} {rex_command}', "]"]
+    def rex_only(keysym, command):
+        return [f"termhints < {keysym} [", f'    "Rex" : {SELF} {command}', "]"]
 
     lines = [
-        f"# cmux-hints: {HOTKEY} labels URLs/UUIDs on the focused cmux or Rex tab, type a label to copy it",
+        f"# term-hints: {HOTKEY} (bound in Rex) labels URLs/UUIDs on the focused Rex pane, type a label to copy it",
         f":: default : {SELF} restore",
-        ":: cmuxhints",
-        f"{HOTKEY} [",
-        f'    "cmux" : {SELF} show',
-        "]",
-        f"{ENTER_MODE_KEY} ; cmuxhints",
-        f"cmuxhints < {EXIT_MODE_KEY} ; default",
+        ":: termhints",
+        f"{ENTER_MODE_KEY} ; termhints",
+        f"termhints < {EXIT_MODE_KEY} ; default",
     ]
-    lines += app_only("escape", "exit")
-    lines += app_only(HOTKEY, "toggle", "toggle rex")
+    lines += rex_only("escape", "exit")
+    lines += rex_only(HOTKEY, "toggle")
     for c in ALPHABET:
-        lines += app_only(c, f"key {c}")
+        lines += rex_only(c, f"key {c}")
     print("\n".join(lines))
 
 
