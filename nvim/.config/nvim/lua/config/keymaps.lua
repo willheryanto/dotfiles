@@ -119,6 +119,15 @@ map("n", "<leader>xq", "<cmd>copen<cr>", { desc = "Quickfix list" })
 
 -- Diagnostic navigation
 map("n", "<leader>cd", vim.diagnostic.open_float, { desc = "Line diagnostics" })
+map("n", "<leader>cy", function()
+  local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local msgs = vim.tbl_map(function(d) return d.message end, vim.diagnostic.get(0, { lnum = lnum }))
+  if #msgs == 0 then
+    vim.notify("No diagnostics on this line", vim.log.levels.WARN)
+    return
+  end
+  vim.fn.setreg("+", table.concat(msgs, "\n"))
+end, { desc = "Yank line diagnostics" })
 map("n", "]e", function() vim.diagnostic.jump({ count = 1, severity = vim.diagnostic.severity.ERROR }) end, { desc = "Next error" })
 map("n", "[e", function() vim.diagnostic.jump({ count = -1, severity = vim.diagnostic.severity.ERROR }) end, { desc = "Prev error" })
 
