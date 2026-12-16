@@ -38,11 +38,12 @@ PATTERNS = [
     re.compile(r"https?://" + URL_CHARS + r"+"),
     re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
     # Absolute or ~/ file paths with at least two segments; the lookbehind skips URL paths and relative paths.
-    re.compile(r"(?<![\w/.:~-])~?/[\w.+@%-]+(?:/[\w.+@%-]+)+" + LINE_SUFFIX),
+    # Segments may hold * globs (~/logs/*.log).
+    re.compile(r"(?<![\w/.:~-])~?/[\w.+@%*-]+(?:/[\w.+@%*-]+)+" + LINE_SUFFIX),
     # Relative paths with at least two segments that are dot-led (.tmp/x, ./x, ../x) or end in a file extension
-    # (src/main.go), so prose like and/or or TCP/IP stays unlabelled.
-    re.compile(r"(?<![\w/.:~@%+-])(?:\.[\w.+@%-]*/[\w.+@%/-]*[\w+@%-]/?"
-               r"|[\w+@%-][\w.+@%-]*(?:/[\w.+@%-]+)*/[\w+@%-][\w.+@%-]*\.[A-Za-z]\w*)" + LINE_SUFFIX),
+    # (src/main.go, data/*.csv), so prose like and/or or TCP/IP stays unlabelled. Only the first character can't be *.
+    re.compile(r"(?<![\w/.:~@%+-])(?:\.[\w.+@%-]*/[\w.+@%/*-]*[\w+@%*-]/?"
+               r"|[\w+@%-][\w.+@%*-]*(?:/[\w.+@%*-]+)*/[\w+@%*-][\w.+@%*-]*\.[A-Za-z]\w*)" + LINE_SUFFIX),
     # Bare file names (< query.sql, CLAUDE.md); only known extensions, so os.path, example.com or e.g stay unlabelled.
     re.compile(r"(?<![\w/.:~@%+-])[\w+@%-][\w.+@%-]*\.(?:" + FILE_EXTS + r")" + LINE_SUFFIX + r"(?![\w/@%+-]|\.\w)"),
     re.compile(r"(?<![\w/.-])(?:" + JIRA_PROJECTS + r")-\d+\b"),
