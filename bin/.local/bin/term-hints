@@ -8,7 +8,12 @@ Rex's cmd+shift+x binding runs `show BLOCK SESSION`; skhd drives the rest (see `
   key K     handle one typed label character
   exit      remove the labels and leave the mode (Esc)
   restore   remove the labels (also runs whenever skhd returns to its default mode)
+
+Where skhd can't take the label keys (Rex on the phone), Rex's action lists the same texts in its palette:
+  list BLOCK                print the texts `show` would label as a JSON list, bottom-most first
+  copy BLOCK SESSION TEXT   copy TEXT on the Mac and, by OSC 52 through the pane, in the app showing it
 """
+import base64
 import fcntl
 import json
 import os
@@ -119,6 +124,17 @@ def code_hits(lines, styled, width):
             if len(text.strip()) > 1:
                 hits.append((row, start + len(text) - len(text.lstrip()), text.strip()))
     return hits
+
+
+def screen_hits(lines, styled, width):
+    """One hit per start cell (the longest text wins), in screen order."""
+    hits = find_hits(lines, width) + code_hits(lines, styled, width)
+    return sorted({(r, c): (r, c, t) for r, c, t in sorted(hits, key=lambda h: len(h[2]))}.values())
+
+
+def unique_texts(hits):
+    """Bottom-most first, so those get the shortest labels."""
+    return list(dict.fromkeys(text for _, _, text in reversed(hits)))
 
 
 def make_labels(texts):
@@ -265,10 +281,8 @@ def show(block=None, session=None):
         if not screen:
             return
         lines, styled, cols = screen
-        hits = find_hits(lines, cols) + code_hits(lines, styled, cols)
-        # One hit per start cell (the longest text wins), in screen order so the bottom-most get the shortest labels.
-        hits = sorted({(r, c): (r, c, t) for r, c, t in sorted(hits, key=lambda h: len(h[2]))}.values())
-        labels = make_labels(list(dict.fromkeys(text for _, _, text in reversed(hits))))
+        hits = screen_hits(lines, styled, cols)
+        labels = make_labels(unique_texts(hits))
         if not labels:
             return
         # The capture joins soft-wrapped rows, so map each logical line back to its first screen row.
@@ -287,6 +301,18 @@ def show(block=None, session=None):
     subprocess.run([SKHD, "-k", ENTER_MODE_KEY])
     subprocess.Popen([sys.executable, SELF, "watchdog", token], start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def list_hits(block):
+    screen = rex_screen(block)
+    print(json.dumps(unique_texts(screen_hits(*screen)) if screen else []))
+
+
+def copy(block, session, text):
+    subprocess.run(["pbcopy"], input=text, text=True, check=True)
+    target = rex_target(block, session)
+    if target:
+        write_tty(target[2], "\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x07")
 
 
 def toggle():
@@ -364,7 +390,7 @@ def skhd_config():
 def main():
     cmd, *rest = sys.argv[1:] or ["show"]
     {"show": show, "toggle": toggle, "key": key, "exit": exit_mode, "restore": restore, "watchdog": watchdog,
-     "skhd": skhd_config}[cmd](*rest)
+     "skhd": skhd_config, "list": list_hits, "copy": copy}[cmd](*rest)
 
 
 if __name__ == "__main__":
