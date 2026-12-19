@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# lock: lock this Mac's screen, or unlock it by typing the login password into
+# the lock screen. For when the Mac is only reachable through a terminal.
+# The shell's app (Rex Server, Terminal) needs Accessibility to send the keys.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: lock [on|off|status]
+
+  on      lock the screen (default)
+  off     ask for the login password and type it into the lock screen
+  status  print "locked" or "unlocked"
+EOF
+}
+
+is_locked() {
+  [[ "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]
+}
+
+# wait_for locked|unlocked: poll for up to 5 seconds.
+wait_for() {
+  for _ in {1..10}; do
+    if is_locked; then
+      [[ "$1" == locked ]] && return 0
+    else
+      [[ "$1" == unlocked ]] && return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+lock_on() {
+  if is_locked; then
+    echo "already locked"
+    return 0
+  fi
+  osascript -e 'tell application "System Events" to keystroke "q" using {control down, command down}'
+  if ! wait_for locked; then
+    echo "screen did not lock" >&2
+    return 1
+  fi
+  echo "locked"
+}
+
+lock_off() {
+  local pw typed
+  if ! is_locked; then
+    echo "already unlocked"
+    return 0
+  fi
+  [[ -t 0 ]] || { echo "lock off needs a terminal to ask for the password" >&2; return 1; }
+  IFS= read -rs -p "Login password: " pw
+  echo
+  [[ -n "$pw" ]] || { echo "no password given" >&2; return 1; }
+
+  # Wake the display and give the password field time to appear.
+  caffeinate -u -t 5 &
+  sleep 3
+
+  # The script checks the lock itself just before typing: if the Mac unlocked
+  # meanwhile (Touch ID, Watch), the keys would go to the front app.
+  # It is piped in, so the password is never in argv or a temp file.
+  pw=${pw//\\/\\\\}
+  pw=${pw//\"/\\\"}
+  typed=$(printf '%s\n' \
+    'if (do shell script "ioreg -n Root -d1") does not contain "\"CGSSessionScreenIsLocked\"=Yes" then return "skipped"' \
+    'tell application "System Events"' \
+    "keystroke \"$pw\"" \
+    'keystroke return' \
+    'end tell' | osascript)
+  if [[ "$typed" == skipped ]]; then
+    echo "already unlocked"
+    return 0
+  fi
+
+  # One attempt only: repeated wrong passwords can lock the account.
+  if ! wait_for unlocked; then
+    echo "still locked: wrong password, or the keys did not reach the lock screen" >&2
+    return 1
+  fi
+  echo "unlocked"
+}
+
+case "${1:-on}" in
+  on) lock_on ;;
+  off) lock_off ;;
+  status) if is_locked; then echo locked; else echo unlocked; fi ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
