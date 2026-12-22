@@ -23,13 +23,12 @@ return {
     ui = {
       fold_checks = false,
     },
-    -- Review tabs use the same keys as codediff; hunks are ]h/[h via the global diff-mode map
+    -- Review tabs use the same keys as codediff; hunks are ]h/[h via the global diff-mode map. The file panel keeps
+    -- octo's <localleader>b / <localleader>e: codediff's <leader>b waits on the <leader>b buffer maps
     mappings = {
       review_diff = {
         select_next_entry = { lhs = "<Tab>" },
         select_prev_entry = { lhs = "<S-Tab>" },
-        toggle_files = { lhs = "<leader>b" },
-        focus_files = { lhs = "<leader>e" },
         close_review_tab = { lhs = "q" },
         -- replaced by the worktree gf in the BufEnter autocmd below
         goto_file = { lhs = "" },
@@ -37,8 +36,6 @@ return {
       file_panel = {
         select_next_entry = { lhs = "<Tab>" },
         select_prev_entry = { lhs = "<S-Tab>" },
-        toggle_files = { lhs = "<leader>b" },
-        focus_files = { lhs = "<leader>e" },
         close_review_tab = { lhs = "q" },
       },
       review_thread = {
@@ -52,6 +49,8 @@ return {
   },
   config = function(_, opts)
     require("octo").setup(opts)
+    -- stacked diff and floating file panel on a narrow terminal
+    require("config.octo_compact")
 
     local function when_octo_pr_ready(bufnr, callback)
       local attempts = 0
@@ -345,6 +344,22 @@ return {
               desc = "Go to definition (PR head worktree)",
             })
           end
+        elseif vim.api.nvim_buf_get_name(args.buf):match("^octo://.+/review/.+/threads/") then
+          -- K on a review comment asks about its thread: the commented lines and the comments
+          vim.keymap.set("n", "K", function()
+            require("octo-claude").explain()
+          end, {
+            buffer = args.buf,
+            silent = true,
+            desc = "Claude: explain review thread",
+          })
+          vim.keymap.set("n", "gK", function()
+            require("octo-claude").explain({ deep = true })
+          end, {
+            buffer = args.buf,
+            silent = true,
+            desc = "Claude: deep explain review thread",
+          })
         end
 
         vim.keymap.set("n", "<localleader>ka", function()
