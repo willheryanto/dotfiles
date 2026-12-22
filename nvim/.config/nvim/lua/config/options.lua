@@ -42,6 +42,22 @@ opt.confirm = true
 
 -- Clipboard
 opt.clipboard = vim.env.SSH_CONNECTION and "" or "unnamedplus"
+if not vim.env.SSH_CONNECTION then
+  -- Through Rex, Neovim runs on the Mac: a copy also goes to the terminal app showing it (the phone) by OSC 52. Paste
+  -- stays pbpaste, as terminals often block or prompt for OSC 52 paste
+  local function copy(reg)
+    local osc52 = require("vim.ui.clipboard.osc52").copy(reg)
+    return function(lines, regtype)
+      vim.fn.system({ "pbcopy" }, lines)
+      osc52(lines, regtype)
+    end
+  end
+  vim.g.clipboard = {
+    name = "pbcopy+osc52",
+    copy = { ["+"] = copy("+"), ["*"] = copy("*") },
+    paste = { ["+"] = { "pbpaste" }, ["*"] = { "pbpaste" } },
+  }
+end
 
 -- Completion
 opt.completeopt = "menu,menuone,noselect"
