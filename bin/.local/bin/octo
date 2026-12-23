@@ -124,6 +124,12 @@ fzf_style=(--ansi --layout=reverse --info=inline-right --highlight-line --pointe
   --border-label-pos=3 --no-sort --prompt='❯ ' --with-shell='bash -c'
   --color='border:bright-black,label:bold,header:yellow,footer:bright-black,pointer:green,prompt:cyan')
 
+# fzf --bind for a footer of keys: <full>, or <short> on a screen too narrow for it (a phone), also after a resize.
+# fzf leaves the footer 2 columns less than FZF_COLUMNS
+footer_bind() {
+  printf 'start,resize:transform-footer:if ((FZF_COLUMNS < %d)); then echo %q; else echo %q; fi' "$((${#1} + 2))" "$2" "$1"
+}
+
 # One line per item: depth (2 leading spaces per level), section heading, state, url, title, separated by \037
 parse_items() {
   [[ -f $todo ]] || return 0
@@ -1353,7 +1359,8 @@ cmd_open() {
     # GitHub has news for a PR
     out=$(tail -n +2 "$work/rows" | OCTO_SEC=$sec OCTO_WORK=$work fzf "${fzf_style[@]}" --delimiter=$'\037' \
       --with-nth=3.. --border-label=" $sec " --header="$(head -1 "$work/rows")" \
-      --footer='⏎ review · ^d done/undo · ^o browser · ^r refresh · ^a refresh all · ^g claude · ^x close PR tabs · esc leave' \
+      --bind "$(footer_bind '⏎ review · ^d done/undo · ^o browser · ^r refresh · ^a refresh all · ^g claude · ^x close PR tabs · esc leave' \
+        '⏎ open · ^d done · ^o web · ^r/^a load · ^g claude · ^x close')" \
       --preview="{ cat {2} 2>/dev/null || $(printf '%q' "$self") __preview {1}; }; cat {2}.news 2>/dev/null" \
       --preview-window='right,50%,wrap,border-left,<120(down,45%,wrap,border-top)' \
       --expect=ctrl-d,ctrl-o,ctrl-r,ctrl-a,ctrl-g,ctrl-x,ctrl-q --track --id-nth=1 \
@@ -1538,7 +1545,8 @@ cmd_continue() {
       fi
       echo
     done | fzf "${fzf_style[@]}" --delimiter=$'\037' --with-nth=2.. --border-label=" octo review$note " \
-      --footer="enter open · ^d done · ^r rename · ^y copy links · ^x kill sessions · $toggle · esc leave" \
+      --bind "$(footer_bind "enter open · ^d done · ^r rename · ^y copy links · ^x kill sessions · $toggle · esc leave" \
+        "⏎ open · ^d done · ^r name · ^y copy · ^x kill · ${toggle% done}")" \
       --expect=ctrl-x,ctrl-r,ctrl-d,ctrl-a,ctrl-y --bind "load:pos($pos)" \
       --preview="$(printf '%q' "$self") __tree {1}" \
       --preview-window='right,50%,wrap,border-left,<120(down,45%,wrap,border-top)') || rc=$?
